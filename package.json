@@ -1,0 +1,23 @@
+{
+  "name": "securetrack",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Centralized Product, Client & Application Security Management System",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev:backend": "npm run dev -w backend",
+    "dev:frontend": "npm run dev -w frontend",
+    "build:backend": "npm run build -w backend",
+    "build:frontend": "npm run build -w frontend",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "prisma:generate": "npm run prisma:generate -w backend",
+    "prisma:migrate": "npm run prisma:migrate -w backend"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

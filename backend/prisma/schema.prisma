@@ -1,0 +1,2267 @@
+// SecureTrack database schema
+// Phase 1, Step 1 (SRS Section 37.2): Foundations — auth, roles, scopes, audit, settings, lookups.
+// Table and column names follow SRS Section 24 (Database Design) and Section 26 (Data Dictionary),
+// Domain A (security and access) and Domain B (configuration and system), plus audit_logs (Domain L)
+// which is needed from day one per NFR-LOG-001.
+//
+// Standard columns (DB-C02): created_at, created_by, updated_at, updated_by, row_version, is_archived
+// on every table except append-only ones (DB-C03): audit_logs, import_job_errors.
+// Soft-archive only, never a hard delete (BR-042).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Server-side session store (connect-pg-simple's table shape, app.ts). Not an
+// SRS table; modeled here only so Prisma tracks it instead of fighting with
+// connect-pg-simple over who owns it (it would otherwise show up as an
+// unmanaged table in every `prisma migrate diff` and get proposed for
+// deletion). createTableIfMissing is turned off in app.ts accordingly.
+model Session {
+  sid    String   @id @db.VarChar
+  sess   Json
+  expire DateTime @db.Timestamp(6)
+
+  @@index([expire], map: "IDX_session_expire")
+  @@map("session")
+}
+
+// ---------------------------------------------------------------------------
+// Domain A: security and access (Section 24.3 / 26.1)
+// ---------------------------------------------------------------------------
+
+enum UserStatus {
+  Active
+  Inactive
+  Locked
+  Pending
+}
+
+model User {
+  id           BigInt     @id @default(autoincrement())
+  username     String     @unique @db.VarChar(60)
+  displayName  String     @map("display_name") @db.VarChar(120)
+  email        String     @unique @db.VarChar(255)
+  passwordHash String     @map("password_hash") @db.VarChar(255)
+  status       UserStatus @default(Active)
+  department   String?    @db.VarChar(100)
+  jobTitle     String?    @map("job_title") @db.VarChar(100) // doubles as "Designation" on the employee import
+  phone        String?    @db.VarChar(30)
+  timeZone     String     @default("Asia/Dhaka") @map("time_zone") @db.VarChar(50)
+
+  // FR-IMP: HR-side fields, only ever populated via the employee import
+  // (employee-import module) — null on the bootstrap admin and any account
+  // created another way. employeeId is the import's natural key (BR-046);
+  // nullable+unique, same NULL-is-distinct pattern as cveId/instanceReference.
+  employeeId          String? @unique @map("employee_id") @db.VarChar(30)
+  team                String? @db.VarChar(100)
+  division            String? @db.VarChar(100)
+  grade               String? @db.VarChar(100) // widened from 20 — real HR data includes values like "Executive Vice President"
+  reportingManagerId  BigInt? @map("reporting_manager_id")
+  reportingManager    User?   @relation("UserReportingManager", fields: [reportingManagerId], references: [id], onDelete: Restrict)
+  directReports       User[]  @relation("UserReportingManager")
+
+  // NFR-MFA-001
+  mfaEnabled   Boolean @default(false) @map("mfa_enabled")
+  mfaSecretEnc Bytes?  @map("mfa_secret_enc")
+
+  // NFR-AUT-002
+  failedLoginCount   Int       @default(0) @map("failed_login_count") @db.SmallInt
+  lockedUntil        DateTime? @map("locked_until")
+  lastLoginAt        DateTime? @map("last_login_at")
+  passwordChangedAt  DateTime? @map("password_changed_at")
+  mustChangePassword Boolean   @default(true) @map("must_change_password")
+
+  // DB-C02 standard columns. created_by is nullable only on this table to allow
+  // the bootstrap/first administrator row, which by definition has no creator.
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt?   @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  userRoles         UserRole[]
+  userScopes        UserScope[]
+  savedViews        SavedView[]
+  recordDrafts      RecordDraft[]
+  startedImportJobs ImportJob[]
+  auditLogEntries   AuditLog[]
+
+  // Domain C/D/E soft-ownership back-relations (Section 26.3): kept as real
+  // Prisma relations, not bare BigInt columns, so the FK exists at the
+  // database level per DB-C07 even though these fields are rarely navigated
+  // from the User side.
+  ownedProducts            Product[]                    @relation("ProductOwner")
+  ledProducts              Product[]                    @relation("ProductTechnicalLead")
+  ledApplications          Application[]                @relation("ApplicationTechnicalLead")
+  ownedModules             Module[]                     @relation("ModuleOwner")
+  ownedClients             Client[]                     @relation("ClientRelationshipOwner")
+  supportedInstallations   ClientInstallation[]         @relation("InstallationSupportOwner")
+  ownedVulnerabilities     Vulnerability[]              @relation("VulnerabilityOwner")
+  remediationAssignments   RemediationRecord[]          @relation("RemediationAssignee")
+  verifiedInstances        AffectedClientInstallation[] @relation("InstanceVerifier")
+  ownedInstances           AffectedClientInstallation[] @relation("InstanceOwner")
+  requestedRiskAcceptances RiskAcceptance[]             @relation("RiskAcceptanceRequester")
+  approvedRiskAcceptances  RiskAcceptance[]             @relation("RiskAcceptanceApprover")
+  revokedRiskAcceptances   RiskAcceptance[]             @relation("RiskAcceptanceRevoker")
+
+  // Step 8/9 (FR-INT, FR-DB, FR-ACT, FR-NTF) back-relations.
+  integrationsAsBusinessOwner  ThirdPartyIntegration[]    @relation("IntegrationBusinessOwner")
+  integrationsAsTechnicalOwner ThirdPartyIntegration[]    @relation("IntegrationTechnicalOwner")
+  databaseAccountsOwned        DatabaseAccount[]          @relation("DatabaseAccountOwner")
+  databasePermissionReviews    DatabasePermissionReview[] @relation("DatabaseReviewReviewer")
+  actionsResponsibleFor        Action[]                   @relation("ActionResponsiblePerson")
+  actionsAssigned              Action[]                   @relation("ActionAssignedBy")
+  notifications                Notification[]             @relation("NotificationRecipient")
+
+  @@index([reportingManagerId])
+  @@map("users")
+}
+
+model Role {
+  id          BigInt  @id @default(autoincrement())
+  code        String  @unique @db.VarChar(50)
+  name        String  @unique @db.VarChar(100)
+  description String? @db.VarChar(500)
+  isSystem    Boolean @default(false) @map("is_system")
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  rolePermissions RolePermission[]
+  userRoles       UserRole[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id          BigInt @id @default(autoincrement())
+  code        String @unique @db.VarChar(100) // pattern module.action, e.g. vulnerability.close
+  moduleCode  String @map("module_code") @db.VarChar(30)
+  description String @db.VarChar(300)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  rolePermissions RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  id           BigInt @id @default(autoincrement())
+  roleId       BigInt @map("role_id")
+  permissionId BigInt @map("permission_id")
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([roleId, permissionId])
+  @@index([permissionId])
+  @@map("role_permissions")
+}
+
+model UserRole {
+  id        BigInt    @id @default(autoincrement())
+  userId    BigInt    @map("user_id")
+  roleId    BigInt    @map("role_id")
+  validFrom DateTime? @map("valid_from") @db.Date
+  validTo   DateTime? @map("valid_to") @db.Date
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@index([roleId])
+  @@map("user_roles")
+}
+
+enum ScopeType {
+  Product
+  Client
+  Application
+  Environment
+}
+
+enum ScopeAccessMode {
+  ReadOnly
+  ReadWrite
+}
+
+// BR-040: access requires both the role permission and the product/client scope.
+model UserScope {
+  id         BigInt          @id @default(autoincrement())
+  userId     BigInt          @map("user_id")
+  scopeType  ScopeType       @map("scope_type")
+  scopeId    BigInt          @map("scope_id") // id in the table implied by scopeType
+  accessMode ScopeAccessMode @default(ReadWrite) @map("access_mode")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([userId, scopeType, scopeId])
+  @@index([scopeType, scopeId])
+  @@map("user_scopes")
+}
+
+// ---------------------------------------------------------------------------
+// Domain B: configuration and system (Section 24.4 / 26.2)
+// ---------------------------------------------------------------------------
+
+model LookupValue {
+  id          BigInt  @id @default(autoincrement())
+  listCode    String  @map("list_code") @db.VarChar(50) // e.g. SEVERITY, VULN_CATEGORY, ACCOUNT_TYPE
+  valueCode   String  @map("value_code") @db.VarChar(50)
+  displayName String  @map("display_name") @db.VarChar(100)
+  sortOrder   Int     @default(0) @map("sort_order") @db.SmallInt
+  isActive    Boolean @default(true) @map("is_active")
+  isSystem    Boolean @default(false) @map("is_system")
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([listCode, valueCode])
+  @@index([listCode, sortOrder])
+  @@map("lookup_values")
+}
+
+enum SettingValueType {
+  Integer
+  Decimal
+  Boolean
+  Text
+  Json
+}
+
+model SystemSetting {
+  id           BigInt           @id @default(autoincrement())
+  settingKey   String           @unique @map("setting_key") @db.VarChar(100)
+  settingValue Json             @map("setting_value")
+  valueType    SettingValueType @map("value_type")
+  description  String?          @db.VarChar(300)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@map("system_settings")
+}
+
+enum SlaSeverity {
+  Critical
+  High
+  Medium
+  Low
+}
+
+enum EnvironmentType {
+  Production
+  NonProduction
+}
+
+// BR-015: remediation target days by severity, environment type and optional product.
+model SlaPolicy {
+  id              BigInt          @id @default(autoincrement())
+  severity        SlaSeverity
+  environmentType EnvironmentType @default(Production) @map("environment_type")
+  productId       BigInt?         @map("product_id") // null means all products
+  targetDays      Int             @map("target_days") @db.SmallInt
+  effectiveFrom   DateTime        @map("effective_from") @db.Date
+  effectiveTo     DateTime?       @map("effective_to") @db.Date
+
+  product Product? @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@index([severity, environmentType])
+  @@map("sla_policies")
+}
+
+model SavedView {
+  id          BigInt  @id @default(autoincrement())
+  userId      BigInt  @map("user_id")
+  screenCode  String  @map("screen_code") @db.VarChar(40)
+  name        String  @db.VarChar(80)
+  filterJson  Json    @map("filter_json")
+  columnsJson Json?   @map("columns_json")
+  isDefault   Boolean @default(false) @map("is_default")
+  isShared    Boolean @default(false) @map("is_shared")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([userId, screenCode, name])
+  @@index([userId, screenCode])
+  @@map("saved_views")
+}
+
+enum ImportMode {
+  ValidRowsOnly
+  AllOrNothing
+}
+
+enum ImportStatus {
+  Uploaded
+  Validating
+  Preview
+  Running
+  Completed
+  CompletedWithErrors
+  Rejected
+  Failed
+}
+
+model ImportJob {
+  id            BigInt       @id @default(autoincrement())
+  batchCode     String       @unique @map("batch_code") @db.VarChar(30) // IMP-yyyymmdd-nnnn
+  importType    String       @map("import_type") @db.VarChar(40)
+  mode          ImportMode   @default(ValidRowsOnly)
+  fileName      String       @map("file_name") @db.VarChar(255)
+  fileSha256    String       @map("file_sha256") @db.Char(64)
+  status        ImportStatus @default(Uploaded)
+  totalRows     Int          @default(0) @map("total_rows")
+  validRows     Int          @default(0) @map("valid_rows")
+  errorRows     Int          @default(0) @map("error_rows")
+  committedRows Int          @default(0) @map("committed_rows")
+  startedBy     BigInt       @map("started_by")
+  startedAt     DateTime     @default(now()) @map("started_at")
+  finishedAt    DateTime?    @map("finished_at")
+  // Holds the validated rows between preview and commit (FR-IMP-002: "commit
+  // only after confirmation"). Password values are already argon2-hashed by
+  // the time they land here — never the plaintext (BR-033) — and this is
+  // cleared (set to null) once the job reaches a terminal status, so a
+  // forgotten Preview job doesn't leave hashes sitting around indefinitely.
+  payload       Json?
+
+  starter User             @relation(fields: [startedBy], references: [id], onDelete: Restrict)
+  errors  ImportJobError[]
+
+  @@index([importType, startedAt])
+  @@index([status])
+  @@map("import_jobs")
+}
+
+// Append-only (DB-C03): no update or delete path, only created_at/created_by.
+model ImportJobError {
+  id           BigInt  @id @default(autoincrement())
+  importJobId  BigInt  @map("import_job_id")
+  rowNumber    Int     @map("row_number") // header is row 1
+  columnName   String? @map("column_name") @db.VarChar(80)
+  errorCode    String  @map("error_code") @db.VarChar(12)
+  errorMessage String  @map("error_message") @db.VarChar(500)
+  rawValue     String? @map("raw_value") @db.VarChar(500) // masked when secret-like
+
+  importJob ImportJob @relation(fields: [importJobId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  createdBy BigInt?  @map("created_by")
+
+  @@index([importJobId])
+  @@map("import_job_errors")
+}
+
+model RecordDraft {
+  id         BigInt @id @default(autoincrement())
+  userId     BigInt @map("user_id")
+  screenCode String @map("screen_code") @db.VarChar(40)
+  recordRef  String @map("record_ref") @db.VarChar(60) // record id or "NEW"
+  payload    Json // form values; secret-like values dropped before saving (BR-033)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([userId, screenCode, recordRef])
+  @@index([userId, updatedAt])
+  @@map("record_drafts")
+}
+
+// ---------------------------------------------------------------------------
+// Domain L (partial): audit_logs — needed from day one per NFR-LOG-001 / ADR-06,
+// every change is written in the same transaction as the change it records.
+// ---------------------------------------------------------------------------
+
+enum AuditAction {
+  Create
+  Update
+  Archive
+  StatusChange
+  Login
+  LoginFailed
+  Logout
+  Export
+  Import
+  PermissionChange
+  Approve
+  Reject
+}
+
+// Append-only (DB-C03), hash-chained (NFR-LOG-002). entity_type/entity_id are
+// deliberately not foreign-keyed so history survives archiving of the source row.
+model AuditLog {
+  id            BigInt      @id @default(autoincrement())
+  occurredAt    DateTime    @default(now()) @map("occurred_at")
+  userId        BigInt?     @map("user_id") // null for system/scheduled jobs
+  userName      String      @map("user_name") @db.VarChar(120)
+  moduleCode    String      @map("module_code") @db.VarChar(30)
+  action        AuditAction
+  recordType    String?     @map("record_type") @db.VarChar(30)
+  recordId      BigInt?     @map("record_id")
+  previousValue Json?       @map("previous_value")
+  newValue      Json?       @map("new_value")
+  ipAddress     String?     @map("ip_address") @db.VarChar(45)
+  userAgent     String?     @map("user_agent") @db.VarChar(255)
+  correlationId String?     @map("correlation_id") @db.VarChar(40)
+  previousHash  String      @map("previous_hash") @db.Char(64)
+  entryHash     String      @map("entry_hash") @db.Char(64)
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([moduleCode, recordId])
+  @@index([userId])
+  @@index([occurredAt])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1, Step 2 (SRS Section 37.2): product, client, installation,
+// technology and dependency registers (Domain C, D, E; Section 24.5-24.7 /
+// 26.3-26.5). FR-PRD, FR-CLT, FR-TEC, FR-DEP.
+// ---------------------------------------------------------------------------
+
+// Domain C: inventory (Section 24.5 / 26.3)
+
+enum ProductStatus {
+  Active
+  Maintenance
+  EndOfLife
+  Retired
+}
+
+enum BusinessCriticality {
+  Critical
+  High
+  Medium
+  Low
+}
+
+enum DataClassification {
+  Public
+  Internal
+  Confidential
+  Restricted
+}
+
+// FR-PRD-001: created via Quick Add with 4 mandatory fields (name, code,
+// owner, criticality); everything else is optional (BR-045).
+model Product {
+  id                   BigInt              @id @default(autoincrement())
+  code                 String              @unique @db.VarChar(30) // BR-052: 2-12 chars, A-Z 0-9 hyphen, stored upper
+  name                 String              @unique @db.VarChar(150)
+  description          String?             @db.Text
+  productType          String?             @map("product_type") @db.VarChar(30) // lookup PRODUCT_TYPE
+  status               ProductStatus       @default(Active)
+  ownerUserId          BigInt?             @map("owner_user_id")
+  technicalLeadId      BigInt?             @map("technical_lead_id")
+  businessCriticality  BusinessCriticality @default(Medium) @map("business_criticality")
+  dataClassification   DataClassification  @default(Confidential) @map("data_classification")
+  handlesFinancialData Boolean             @default(false) @map("handles_financial_data")
+
+  owner         User? @relation("ProductOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+  technicalLead User? @relation("ProductTechnicalLead", fields: [technicalLeadId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  applications    Application[]
+  productVersions ProductVersion[]
+  clientProducts  ClientProduct[]
+  installations   ClientInstallation[]
+  slaPolicies     SlaPolicy[]
+  vulnerabilities Vulnerability[]
+
+  // Step 8/9 (FR-INT, FR-DB, FR-ACT) back-relations.
+  integrations      ThirdPartyIntegration[]
+  databaseInstances DatabaseInstance[]
+  actions           Action[]
+
+  @@index([status])
+  @@index([ownerUserId])
+  @@map("products")
+}
+
+enum ApplicationType {
+  Web
+  Mobile
+  Desktop
+  Api
+  Batch
+  DatabaseComponent
+  Other
+}
+
+enum ApplicationStatus {
+  Active
+  Maintenance
+  Retired
+}
+
+model Application {
+  id                   BigInt            @id @default(autoincrement())
+  productId            BigInt            @map("product_id")
+  code                 String            @db.VarChar(30)
+  name                 String            @db.VarChar(150)
+  applicationType      ApplicationType   @map("application_type")
+  isInternetFacing     Boolean           @default(false) @map("is_internet_facing")
+  handlesSensitiveData Boolean           @default(false) @map("handles_sensitive_data")
+  technicalLeadId      BigInt?           @map("technical_lead_id")
+  repositoryReference  String?           @map("repository_reference") @db.VarChar(255) // location/URL only, never credentials (BR-033)
+  status               ApplicationStatus @default(Active)
+
+  product       Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  technicalLead User?   @relation("ApplicationTechnicalLead", fields: [technicalLeadId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  modules                 Module[]
+  productVersions         ProductVersion[]
+  installations           ClientInstallation[]
+  applicationTechnologies ApplicationTechnology[]
+  applicationDependencies ApplicationDependency[]
+  affectedComponents      AffectedComponent[]
+  securityTests           SecurityTest[]
+
+  // Step 8 (FR-INT, FR-DB) back-relations.
+  integrations      ThirdPartyIntegration[]
+  databaseInstances DatabaseInstance[]
+
+  @@unique([productId, code])
+  @@index([applicationType])
+  @@map("applications")
+}
+
+model Module {
+  id            BigInt              @id @default(autoincrement())
+  applicationId BigInt              @map("application_id")
+  name          String              @db.VarChar(150)
+  description   String?             @db.VarChar(1000)
+  criticality   BusinessCriticality @default(Medium)
+  ownerUserId   BigInt?             @map("owner_user_id")
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  owner       User?       @relation("ModuleOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  affectedComponents AffectedComponent[]
+
+  @@unique([applicationId, name])
+  @@map("modules")
+}
+
+enum SupportStatus {
+  Supported
+  Maintenance
+  Deprecated
+  EndOfSupport
+}
+
+// FR-PRD-003 deviation (confirmed by the business): isCurrentStable is NOT
+// exclusive per product+application — different clients can be in
+// production on different versions at the same time (e.g. Bank A on v1,
+// Bank B on v2), so more than one version can carry this flag at once. See
+// products.service.ts/createProductVersion and releases.service.ts/publishRelease.
+model ProductVersion {
+  id                    BigInt        @id @default(autoincrement())
+  productId             BigInt        @map("product_id")
+  applicationId         BigInt?       @map("application_id") // null means the whole product
+  versionLabel          String        @map("version_label") @db.VarChar(40)
+  releaseDate           DateTime?     @map("release_date") @db.Date
+  supportStatus         SupportStatus @default(Supported) @map("support_status")
+  endOfSupportDate      DateTime?     @map("end_of_support_date") @db.Date
+  isCurrentStable       Boolean       @default(false) @map("is_current_stable")
+  releaseNotesReference String?       @map("release_notes_reference") @db.VarChar(255)
+
+  product     Product      @relation(fields: [productId], references: [id], onDelete: Restrict)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  deployedAtInstallations ClientInstallation[]
+  baseForCustomizations   ClientCustomization[]
+  remediationFixes        RemediationRecord[]
+  securityTests           SecurityTest[]
+  applicationTechnologies ApplicationTechnology[]
+
+  @@unique([productId, applicationId, versionLabel])
+  @@index([productId, releaseDate])
+  @@map("product_versions")
+}
+
+enum ClientStatus {
+  Onboarding
+  Active
+  Inactive
+}
+
+model Client {
+  id                   BigInt       @id @default(autoincrement())
+  code                 String       @unique @db.VarChar(30) // BR-052
+  name                 String       @unique @db.VarChar(200)
+  clientCategory       String       @map("client_category") @db.VarChar(30) // lookup CLIENT_CATEGORY
+  status               ClientStatus @default(Active)
+  relationshipOwnerId  BigInt?      @map("relationship_owner_id")
+  country              String       @default("Bangladesh") @db.VarChar(60)
+  securityContactName  String?      @map("security_contact_name") @db.VarChar(120)
+  securityContactEmail String?      @map("security_contact_email") @db.VarChar(255)
+  confirmationRequired Boolean      @default(false) @map("confirmation_required") // BR-006, OD-05
+  contractReference    String?      @map("contract_reference") @db.VarChar(80)
+
+  relationshipOwner User? @relation("ClientRelationshipOwner", fields: [relationshipOwnerId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  clientProducts        ClientProduct[]
+  installations         ClientInstallation[]
+  vulnerabilitySources  VulnerabilitySource[]
+  affectedInstallations AffectedClientInstallation[]
+  securityTests         SecurityTest[]
+  clientFindings        ClientFinding[]
+
+  // Step 8/9 (FR-INT, FR-DB, FR-ACT) back-relations.
+  integrationLinks  IntegrationClient[]
+  databaseInstances DatabaseInstance[]
+  actions           Action[]
+
+  @@index([status])
+  @@map("clients")
+}
+
+enum ClientProductSupportStatus {
+  Active
+  Suspended
+  Ended
+}
+
+model ClientProduct {
+  id                BigInt                     @id @default(autoincrement())
+  clientId          BigInt                     @map("client_id")
+  productId         BigInt                     @map("product_id")
+  contractReference String?                    @map("contract_reference") @db.VarChar(80)
+  startDate         DateTime?                  @map("start_date") @db.Date
+  supportStatus     ClientProductSupportStatus @default(Active) @map("support_status")
+
+  client  Client  @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([clientId, productId])
+  @@index([productId])
+  @@map("client_products")
+}
+
+// FR-CLT-008: six standard environments seeded at bootstrap, administrators
+// may add more.
+model Environment {
+  id           BigInt  @id @default(autoincrement())
+  code         String  @unique @db.VarChar(20) // DEV, SIT, UAT, STAGING, PROD, DR
+  name         String  @db.VarChar(60)
+  isProduction Boolean @default(false) @map("is_production")
+  sortOrder    Int     @default(0) @map("sort_order") @db.SmallInt
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  installations ClientInstallation[]
+  securityTests SecurityTest[]
+
+  // Step 8 (FR-DB) back-relation.
+  databaseInstances DatabaseInstance[]
+
+  @@map("environments")
+}
+
+enum HostingType {
+  ClientOnPremise
+  ClientCloud
+  EraHosted
+}
+
+enum InstallationStatus {
+  Planned
+  Active
+  Decommissioned
+}
+
+// BR-001: an installation is uniquely identified by client, product and
+// environment (here: client, application, environment — application is the
+// deployable unit, per Section 13's hierarchy). BR-008: technology and
+// dependency baseline is copied in once, on creation (see installations.service.ts).
+model ClientInstallation {
+  id                BigInt             @id @default(autoincrement())
+  clientId          BigInt             @map("client_id")
+  productId         BigInt             @map("product_id")
+  applicationId     BigInt             @map("application_id")
+  environmentId     BigInt             @map("environment_id")
+  deployedVersionId BigInt?            @map("deployed_version_id")
+  hostingType       HostingType        @default(ClientOnPremise) @map("hosting_type")
+  baseUrl           String?            @map("base_url") @db.VarChar(255) // HTTPS URL, no credentials (BR-033)
+  goLiveDate        DateTime?          @map("go_live_date") @db.Date
+  status            InstallationStatus @default(Planned)
+  versionChangedOn  DateTime?          @map("version_changed_on") @db.Date
+  supportOwnerId    BigInt?            @map("support_owner_id")
+
+  client          Client          @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  product         Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  application     Application     @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  environment     Environment     @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  deployedVersion ProductVersion? @relation(fields: [deployedVersionId], references: [id], onDelete: Restrict)
+  supportOwner    User?           @relation("InstallationSupportOwner", fields: [supportOwnerId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  customizations           ClientCustomization[]
+  installationTechnologies InstallationTechnology[]
+  dependencyVersions       ClientDependencyVersion[]
+  affectedInstances        AffectedClientInstallation[]
+
+  @@unique([clientId, applicationId, environmentId])
+  @@index([applicationId])
+  @@index([deployedVersionId])
+  @@index([environmentId])
+  @@map("client_installations")
+}
+
+enum CustomizationStatus {
+  Active
+  Retired
+}
+
+model ClientCustomization {
+  id               BigInt              @id @default(autoincrement())
+  installationId   BigInt              @map("installation_id")
+  title            String              @db.VarChar(150)
+  description      String?             @db.Text
+  baseVersionId    BigInt?             @map("base_version_id")
+  securityRelevant Boolean             @default(false) @map("security_relevant")
+  reviewedOn       DateTime?           @map("reviewed_on") @db.Date
+  status           CustomizationStatus @default(Active)
+
+  installation ClientInstallation @relation(fields: [installationId], references: [id], onDelete: Restrict)
+  baseVersion  ProductVersion?    @relation(fields: [baseVersionId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@index([installationId])
+  @@map("client_customizations")
+}
+
+// ---------------------------------------------------------------------------
+// Domain D: technology (Section 24.6 / 26.4)
+// ---------------------------------------------------------------------------
+
+// TECH_CATEGORY lookup (Section 26.4): admin-managed via the Configuration
+// page, not a Prisma enum, so a new category needs no code change (BR-009).
+model TechnologyCategory {
+  id   BigInt @id @default(autoincrement())
+  name String @unique @db.VarChar(40)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@map("technology_categories")
+}
+
+// VULN_CATEGORY lookup (Section 26's lookup_values list_code, same BR-009
+// admin-managed-table pattern as TechnologyCategory/DatabaseTypeOption):
+// Vulnerability.category stays a plain string, this only constrains writes.
+model VulnerabilityCategory {
+  id   BigInt @id @default(autoincrement())
+  name String @unique @db.VarChar(40)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@map("vulnerability_categories")
+}
+
+model Technology {
+  id          BigInt  @id @default(autoincrement())
+  name        String  @db.VarChar(120)
+  category    String  @db.VarChar(40) // TECH_CATEGORY lookup value (see TechnologyCategory)
+  vendor      String? @db.VarChar(120)
+  description String? @db.VarChar(1000)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  versions           TechnologyVersion[]
+  affectedComponents AffectedComponent[]
+
+  @@unique([name, category])
+  @@index([category])
+  @@map("technologies")
+}
+
+model TechnologyVersion {
+  id               BigInt        @id @default(autoincrement())
+  technologyId     BigInt        @map("technology_id")
+  versionLabel     String        @map("version_label") @db.VarChar(40)
+  supportStatus    SupportStatus @default(Supported) @map("support_status")
+  releaseDate      DateTime?     @map("release_date") @db.Date
+  endOfSupportDate DateTime?     @map("end_of_support_date") @db.Date
+  isRecommended    Boolean       @default(false) @map("is_recommended")
+  notes            String?       @db.VarChar(1000)
+
+  technology Technology @relation(fields: [technologyId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  applicationTechnologies  ApplicationTechnology[]
+  installationTechnologies InstallationTechnology[]
+
+  @@unique([technologyId, versionLabel])
+  @@index([supportStatus, endOfSupportDate])
+  @@map("technology_versions")
+}
+
+enum TechnologyRole {
+  Runtime
+  Framework
+  Database
+  Server
+  OperatingSystem
+  Other
+}
+
+// FR-TEC-003: the product baseline stack, copied to installations on
+// assignment (BR-008).
+// productVersionId is nullable: null means the attachment is the
+// application's version-agnostic baseline (every version inherits it, same
+// as before this column existed); set it to scope an entry to one specific
+// ProductVersion of this application (e.g. "v5.3.0 moved to Java 17"),
+// requested so the stack can differ release to release. No DB-level unique
+// constraint spans it (Postgres never treats two NULLs as equal, which would
+// let duplicate baseline rows slip past a unique index) — attachApplicationTechnology
+// checks for an existing exact (applicationId, technologyVersionId,
+// productVersionId) row itself instead.
+model ApplicationTechnology {
+  id                  BigInt         @id @default(autoincrement())
+  applicationId       BigInt         @map("application_id")
+  technologyVersionId BigInt         @map("technology_version_id")
+  productVersionId    BigInt?        @map("product_version_id")
+  role                TechnologyRole @default(Other)
+  isBaseline          Boolean        @default(true) @map("is_baseline")
+
+  application       Application       @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  technologyVersion TechnologyVersion @relation(fields: [technologyVersionId], references: [id], onDelete: Restrict)
+  productVersion    ProductVersion?   @relation(fields: [productVersionId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@index([technologyVersionId])
+  @@index([productVersionId])
+  @@map("application_technologies")
+}
+
+enum TechnologySource {
+  Inherited
+  Overridden
+}
+
+enum ComplianceFlag {
+  Supported
+  Outdated
+  Unsupported
+  Unknown
+}
+
+// BR-008/FR-CLT-005: defaults to Inherited from the application baseline;
+// Overridden rows need override_reason and are never touched by later
+// baseline refreshes.
+model InstallationTechnology {
+  id                  BigInt           @id @default(autoincrement())
+  installationId      BigInt           @map("installation_id")
+  technologyVersionId BigInt           @map("technology_version_id")
+  source              TechnologySource @default(Inherited)
+  overrideReason      String?          @map("override_reason") @db.VarChar(500)
+  verifiedOn          DateTime?        @map("verified_on") @db.Date
+  complianceFlag      ComplianceFlag   @default(Unknown) @map("compliance_flag")
+
+  installation      ClientInstallation @relation(fields: [installationId], references: [id], onDelete: Restrict)
+  technologyVersion TechnologyVersion  @relation(fields: [technologyVersionId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([installationId, technologyVersionId])
+  @@index([technologyVersionId, source])
+  @@map("installation_technologies")
+}
+
+// ---------------------------------------------------------------------------
+// Domain E: dependencies (Section 24.7 / 26.5)
+// ---------------------------------------------------------------------------
+
+enum DependencyEcosystem {
+  Maven
+  Npm
+  NuGet
+  PyPI
+  Pub
+  Other
+}
+
+model Dependency {
+  id          BigInt              @id @default(autoincrement())
+  ecosystem   DependencyEcosystem
+  name        String              @db.VarChar(200)
+  licenseName String?             @map("license_name") @db.VarChar(80)
+  description String?             @db.VarChar(1000)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  applicationDependencies  ApplicationDependency[]
+  clientDependencyVersions ClientDependencyVersion[]
+  affectedComponents       AffectedComponent[]
+
+  @@unique([ecosystem, name])
+  @@map("dependencies")
+}
+
+enum DependencyScope {
+  Runtime
+  Build
+  Test
+}
+
+model ApplicationDependency {
+  id                 BigInt          @id @default(autoincrement())
+  applicationId      BigInt          @map("application_id")
+  dependencyId       BigInt          @map("dependency_id")
+  baselineVersion    String          @map("baseline_version") @db.VarChar(40)
+  recommendedVersion String?         @map("recommended_version") @db.VarChar(40)
+  scope              DependencyScope @default(Runtime)
+  isDirect           Boolean         @default(true) @map("is_direct")
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  dependency  Dependency  @relation(fields: [dependencyId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([applicationId, dependencyId])
+  @@index([dependencyId])
+  @@map("application_dependencies")
+}
+
+enum DependencyComparisonStatus {
+  Equal
+  Outdated
+  Newer
+  Unknown
+}
+
+model ClientDependencyVersion {
+  id               BigInt                     @id @default(autoincrement())
+  installationId   BigInt                     @map("installation_id")
+  dependencyId     BigInt                     @map("dependency_id")
+  installedVersion String                     @map("installed_version") @db.VarChar(40)
+  source           TechnologySource           @default(Inherited)
+  overrideReason   String?                    @map("override_reason") @db.VarChar(500)
+  comparisonStatus DependencyComparisonStatus @default(Unknown) @map("comparison_status")
+  lastCheckedOn    DateTime?                  @map("last_checked_on") @db.Date
+
+  installation ClientInstallation @relation(fields: [installationId], references: [id], onDelete: Restrict)
+  dependency   Dependency         @relation(fields: [dependencyId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([installationId, dependencyId])
+  @@index([dependencyId, comparisonStatus])
+  @@map("client_dependency_versions")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1, Step 3 (SRS Section 37.2): vulnerability master and affected
+// instances, duplicate checks, severity and SLA (Domain F core; Section
+// 24.8 / 26.6). FR-VUL only — remediation_records (FR-REM) and
+// risk_acceptances (FR-NFX) are Domain F tables too but belong to Steps 4
+// and 5 respectively, since fixation_status and the four status columns
+// already live on vulnerabilities/affected_client_installations themselves.
+// ---------------------------------------------------------------------------
+
+// Not an SRS table: a plain atomic counter backing BR-052's per-year,
+// per-prefix identifiers (VUL-2026-0042, and later TST-, ACT-, ...). A single
+// UPSERT ON CONFLICT is safe under concurrent callers because Postgres
+// serializes the conflicting row's lock, unlike "read max, then format".
+model CodeSequence {
+  id         BigInt @id @default(autoincrement())
+  prefix     String @db.VarChar(10)
+  year       Int
+  lastNumber Int    @map("last_number")
+
+  @@unique([prefix, year])
+  @@map("code_sequences")
+}
+
+enum VulnerabilityOrigin {
+  InternalTest
+  ClientReported
+  ThirdPartyDependency
+  Checklist
+  Advisory
+  Other
+}
+
+enum Severity {
+  Critical
+  High
+  Medium
+  Low
+  Info
+}
+
+// BR-013/Section 14.10: the 15-value fixation lifecycle. Enforced by the
+// transition table in fixation.ts, not by this enum alone (an enum can't
+// express "only these transitions are legal").
+enum FixationStatus {
+  Open
+  UnderReview
+  Confirmed
+  Assigned
+  InProgress
+  FixDeveloped
+  QaPending
+  QaPassed
+  QaFailed
+  ReadyForRelease
+  Released
+  Deferred
+  NonFixable
+  FalsePositive
+  Reopened
+}
+
+enum ClosureStatus {
+  Open
+  PartiallyClosed
+  Closed
+  NotApplicable
+}
+
+// FR-VUL-001: Quick Add master vulnerability. BR-002: one master per
+// distinct issue — see vulnerabilities.service.ts's duplicate check.
+model Vulnerability {
+  id                  BigInt              @id @default(autoincrement())
+  vulnerabilityCode   String              @unique @map("vulnerability_code") @db.VarChar(20) // VUL-yyyy-nnnn
+  title               String              @db.VarChar(250)
+  description         String              @db.Text
+  cveId               String?             @map("cve_id") @db.VarChar(20) // CVE-yyyy-nnnn+; BR-002 partial-unique below
+  cweId               String?             @map("cwe_id") @db.VarChar(12)
+  category            String              @db.VarChar(40) // VULN_CATEGORY lookup value (see VulnerabilityCategory)
+  origin              VulnerabilityOrigin
+  productId           BigInt              @map("product_id")
+  internalSeverity    Severity            @map("internal_severity")
+  cvssScore           Decimal?            @map("cvss_score") @db.Decimal(3, 1)
+  cvssVector          String?             @map("cvss_vector") @db.VarChar(120)
+  exploitKnown        Boolean             @default(false) @map("exploit_known")
+  fixationStatus      FixationStatus      @default(Open) @map("fixation_status")
+  closureStatus       ClosureStatus       @default(Open) @map("closure_status") // derived, see vulnerabilities.service.ts
+  discoveredOn        DateTime            @map("discovered_on") @db.Date
+  ownerUserId         BigInt?             @map("owner_user_id")
+  targetDate          DateTime?           @map("target_date") @db.Date // BR-015
+  impactDescription   String?             @map("impact_description") @db.Text
+  remediationGuidance String?             @map("remediation_guidance") @db.Text
+  falsePositiveReason String?             @map("false_positive_reason") @db.VarChar(500) // required when fixationStatus = FalsePositive (BR-014)
+  fixationDocumentLink String?            @map("fixation_document_link") @db.VarChar(500) // set once fixationStatus reaches ReadyForRelease — a reference (URL/ticket), not a file upload, matching installations.verificationEvidence
+  // Historical attribution only (who first reported it), not an active
+  // relationship to navigate from User — same treatment as audit_logs.user_id
+  // vs. status_history.created_by (see schema comment on StatusHistory below).
+  reportedBy          BigInt              @map("reported_by")
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  owner   User?   @relation("VulnerabilityOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  sources          VulnerabilitySource[]
+  components       AffectedComponent[]
+  instances        AffectedClientInstallation[]
+  remediation      RemediationRecord?
+  securityFindings SecurityFinding[]
+  clientFindings   ClientFinding[]
+
+  // DB-I01: a CVE identifier appears on at most one non-archived vulnerability.
+  @@unique([cveId], map: "vulnerabilities_cve_id_key")
+  @@index([internalSeverity, fixationStatus])
+  @@index([productId, ownerUserId])
+  @@index([targetDate])
+  @@map("vulnerabilities")
+}
+
+enum VulnerabilitySourceType {
+  Test
+  ClientReport
+  Checklist
+  Scanner
+  Advisory
+  Manual
+}
+
+// FR-VUL-006: every place an issue was found or reported, without creating a
+// second master (BR-002). securityTestId/clientFindingId are now wired (Step
+// 7 added security_tests/client_findings); FR-CHK (checklists) is still
+// unscheduled, so Checklist sourceType rows still just carry a free-text
+// sourceReference.
+model VulnerabilitySource {
+  id              BigInt                  @id @default(autoincrement())
+  vulnerabilityId BigInt                  @map("vulnerability_id")
+  sourceType      VulnerabilitySourceType @map("source_type")
+  sourceReference String                  @map("source_reference") @db.VarChar(120)
+  clientId        BigInt?                 @map("client_id") // required in practice for ClientReport
+  securityTestId  BigInt?                 @map("security_test_id") // set when sourceType = Test
+  clientFindingId BigInt?                 @map("client_finding_id") // set when sourceType = ClientReport
+  reportedByName  String?                 @map("reported_by_name") @db.VarChar(120)
+  reportedOn      DateTime                @map("reported_on") @db.Date
+  notes           String?                 @db.VarChar(1000)
+
+  vulnerability Vulnerability  @relation(fields: [vulnerabilityId], references: [id], onDelete: Restrict)
+  client        Client?        @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  securityTest  SecurityTest?  @relation(fields: [securityTestId], references: [id], onDelete: Restrict)
+  clientFinding ClientFinding? @relation(fields: [clientFindingId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  createdBy BigInt   @map("created_by")
+
+  @@unique([vulnerabilityId, sourceType, sourceReference])
+  @@index([clientId])
+  @@index([securityTestId])
+  @@index([clientFindingId])
+  @@map("vulnerability_sources")
+}
+
+enum ComponentType {
+  Application
+  Module
+  Dependency
+  Technology
+}
+
+// FR-VUL-004: where the issue lives, and the affected version range used by
+// BR-010's matching engine (versionCompare.ts). Exactly one of
+// applicationId/moduleId/dependencyId/technologyId is set, matching
+// componentType — enforced in the service layer (Prisma can't express an
+// XOR constraint declaratively).
+model AffectedComponent {
+  id                  BigInt        @id @default(autoincrement())
+  vulnerabilityId     BigInt        @map("vulnerability_id")
+  componentType       ComponentType @map("component_type")
+  applicationId       BigInt?       @map("application_id")
+  moduleId            BigInt?       @map("module_id")
+  dependencyId        BigInt?       @map("dependency_id")
+  technologyId        BigInt?       @map("technology_id")
+  affectedFrom        String?       @map("affected_from") @db.VarChar(40) // null means "from the first version"
+  affectedTo          String?       @map("affected_to") @db.VarChar(40) // null means "no upper bound"
+  affectedToInclusive Boolean       @default(false) @map("affected_to_inclusive")
+  fixedVersion        String?       @map("fixed_version") @db.VarChar(40)
+  rangeNote           String?       @map("range_note") @db.VarChar(300)
+
+  vulnerability Vulnerability @relation(fields: [vulnerabilityId], references: [id], onDelete: Restrict)
+  application   Application?  @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  moduleRef     Module?       @relation(fields: [moduleId], references: [id], onDelete: Restrict)
+  dependency    Dependency?   @relation(fields: [dependencyId], references: [id], onDelete: Restrict)
+  technology    Technology?   @relation(fields: [technologyId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@index([vulnerabilityId])
+  @@index([dependencyId])
+  @@index([applicationId])
+  @@map("affected_components")
+}
+
+enum InstanceStatus {
+  Open
+  Accepted
+  Closed
+  NotAffected
+  FalsePositive
+}
+
+// Matches the 11-value deployment lifecycle (Section 14.12 / FR-DPL, Step 4).
+// The column lives here (on the instance) because deployment is tracked per
+// client installation, not per master vulnerability (BR-003/BR-004).
+enum DeploymentStatus {
+  NotPlanned
+  PendingScheduling
+  WaitingClientApproval
+  Scheduled
+  UatDeployed
+  ProductionDeployed
+  DeploymentFailed
+  RolledBack
+  VerificationPending
+  Verified
+  ClientConfirmed
+}
+
+enum VerificationStatus {
+  NotStarted
+  Pending
+  Passed
+  Failed
+}
+
+// Driven by FR-NFX (Step 5); exists here because BR-016's Overdue check and
+// BR-056's "stays in open-risk counts" both need to read it against a bare
+// instance even before risk_acceptances itself is built.
+enum AcceptanceStatus {
+  None
+  Requested
+  Active
+  Expired
+  Revoked
+}
+
+enum ConfirmationStatus {
+  NotRequired
+  Pending
+  Confirmed
+}
+
+enum IdentificationMethod {
+  Auto
+  Manual
+}
+
+// FR-VUL-005: one row per affected client installation (BR-003). This is the
+// "instance" the whole SRS keeps distinct from the master (BR-007) — closing
+// one here (BR-006) never touches another client's row for the same
+// vulnerability, and never changes vulnerabilities.fixation_status (BR-004).
+model AffectedClientInstallation {
+  id                   BigInt               @id @default(autoincrement())
+  vulnerabilityId      BigInt               @map("vulnerability_id")
+  installationId       BigInt               @map("installation_id")
+  clientId             BigInt               @map("client_id") // denormalized from installation, for scope filtering (DB-C10)
+  instanceStatus       InstanceStatus       @default(Open) @map("instance_status")
+  deploymentStatus     DeploymentStatus     @default(NotPlanned) @map("deployment_status")
+  verificationStatus   VerificationStatus   @default(NotStarted) @map("verification_status")
+  acceptanceStatus     AcceptanceStatus     @default(None) @map("acceptance_status")
+  confirmationStatus   ConfirmationStatus   @default(NotRequired) @map("confirmation_status")
+  applicabilityReason  String?              @map("applicability_reason") @db.VarChar(500) // required when NotAffected/FalsePositive
+  identificationMethod IdentificationMethod @default(Auto) @map("identification_method")
+  detectedOn           DateTime             @map("detected_on") @db.Date
+  dueDate              DateTime?            @map("due_date") @db.Date
+  isOverdue            Boolean              @default(false) @map("is_overdue") // derived nightly; see overdue.ts
+  closedOn             DateTime?            @map("closed_on") @db.Date
+  // Historical attribution only (who closed it) — same reasoning as
+  // vulnerabilities.reported_by above.
+  closedBy             BigInt?              @map("closed_by")
+
+  // FR-DPL (Step 4): populated by deployment.ts's validated transitions.
+  scheduledDeploymentDate DateTime? @map("scheduled_deployment_date") @db.Date
+  deploymentNotes         String?   @map("deployment_notes") @db.VarChar(1000) // e.g. a rollback reason
+
+  // FR-VER (Step 4): who verified the fix and how, not just the status.
+  verifiedByUserId     BigInt?   @map("verified_by_user_id")
+  verifiedOn           DateTime? @map("verified_on") @db.Date
+  verificationEvidence String?   @map("verification_evidence") @db.VarChar(500) // reference/ticket/URL, never a secret (BR-033)
+
+  // FR-OWN (Step 6): who is accountable for this specific client's instance
+  // day to day — distinct from vulnerability.owner_user_id (the master
+  // record's owner) and remediation_records.assigned_to_user_id (who is
+  // doing the fix); this is who answers "what's the status" for this one
+  // client's deployment. Nullable: not every instance has one assigned yet.
+  ownerUserId BigInt? @map("owner_user_id")
+
+  vulnerability      Vulnerability       @relation(fields: [vulnerabilityId], references: [id], onDelete: Restrict)
+  installation       ClientInstallation  @relation(fields: [installationId], references: [id], onDelete: Restrict)
+  client             Client              @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  verifiedBy         User?               @relation("InstanceVerifier", fields: [verifiedByUserId], references: [id], onDelete: Restrict)
+  owner              User?               @relation("InstanceOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+  riskAcceptance     RiskAcceptance?
+  dailyStatusUpdates DailyStatusUpdate[]
+  clientFindings     ClientFinding[]
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  // DB-I02: an installation has at most one instance per vulnerability.
+  @@unique([vulnerabilityId, installationId])
+  @@index([installationId])
+  @@index([clientId])
+  @@index([instanceStatus])
+  @@index([deploymentStatus])
+  @@index([verificationStatus])
+  @@index([dueDate])
+  @@index([ownerUserId])
+  @@map("affected_client_installations")
+}
+
+// FR-DST (Step 6): a free-text "what's the status today" note an owner posts
+// against an instance — distinct from status_history, which only records
+// enum transitions (old_value/new_value), not freeform narrative. Append-only
+// like status_history/audit_logs: no update, no archive, the record of what
+// was said on a given day is never edited after the fact.
+model DailyStatusUpdate {
+  id         BigInt @id @default(autoincrement())
+  instanceId BigInt @map("instance_id")
+  note       String @db.VarChar(1000)
+
+  instance AffectedClientInstallation @relation(fields: [instanceId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  createdBy BigInt   @map("created_by")
+
+  @@index([instanceId])
+  @@index([createdAt])
+  @@map("daily_status_updates")
+}
+
+// FR-NFX (Step 5): risk acceptance as the "supporting detail" behind
+// affected_client_installations.acceptance_status, mirroring the
+// RemediationRecord-vs-fixation_status split from Step 4. One row per
+// instance (at most one *current* acceptance request/grant at a time —
+// a re-request after Expired/Revoked reuses the same row rather than
+// piling up history, since status_history already captures the timeline).
+model RiskAcceptance {
+  id                BigInt    @id @default(autoincrement())
+  instanceId        BigInt    @unique @map("instance_id")
+  justification     String    @db.Text
+  requestedByUserId BigInt    @map("requested_by_user_id")
+  requestedOn       DateTime  @map("requested_on") @db.Date
+  approvedByUserId  BigInt?   @map("approved_by_user_id")
+  approvedOn        DateTime? @map("approved_on") @db.Date
+  // Required by the approveAcceptance service action even though the column
+  // itself is nullable (a request with no decision yet has no expiry either).
+  expiresOn         DateTime? @map("expires_on") @db.Date
+  revokedByUserId   BigInt?   @map("revoked_by_user_id")
+  revokedOn         DateTime? @map("revoked_on") @db.Date
+  revokeReason      String?   @map("revoke_reason") @db.VarChar(500)
+
+  instance    AffectedClientInstallation @relation(fields: [instanceId], references: [id], onDelete: Restrict)
+  requestedBy User                       @relation("RiskAcceptanceRequester", fields: [requestedByUserId], references: [id], onDelete: Restrict)
+  approvedBy  User?                      @relation("RiskAcceptanceApprover", fields: [approvedByUserId], references: [id], onDelete: Restrict)
+  revokedBy   User?                      @relation("RiskAcceptanceRevoker", fields: [revokedByUserId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@index([requestedByUserId])
+  @@index([approvedByUserId])
+  @@index([expiresOn])
+  @@map("risk_acceptances")
+}
+
+enum StatusHistoryEntityType {
+  Vulnerability
+  Instance
+  Remediation
+  Acceptance
+  Deployment
+  ClientFinding
+  SecurityTest
+  Action
+  Product
+}
+
+// Append-only (DB-C03). entity_type/entity_id are deliberately not
+// foreign-keyed (Section 24.8) so history survives archiving of the source
+// row. created_by is a plain column, not a relation, for the same reason
+// import_job_errors.created_by is (Step 1): this table is a log, queried by
+// (entity_type, entity_id), not navigated to from User.
+model StatusHistory {
+  id         BigInt                  @id @default(autoincrement())
+  entityType StatusHistoryEntityType @map("entity_type")
+  entityId   BigInt                  @map("entity_id")
+  fieldName  String                  @map("field_name") @db.VarChar(40)
+  oldValue   String?                 @map("old_value") @db.VarChar(100)
+  newValue   String                  @map("new_value") @db.VarChar(100)
+  reason     String?                 @db.VarChar(500)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  createdBy BigInt   @map("created_by")
+
+  @@index([entityType, entityId])
+  @@map("status_history")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1, Step 4 (SRS Section 37.2): remediation, release, deployment,
+// verification (FR-REM / FR-REL / FR-DPL / FR-VER). FR-REL reuses Step 2's
+// ProductVersion as the release vehicle (it already carries a release date
+// and release-notes reference — that is what a release is) rather than
+// introducing a second, parallel "release" entity; publishing a release is a
+// service-layer action (see release.ts), not a new table. FR-DPL/FR-VER's
+// own data already lives on affected_client_installations (added above:
+// scheduled_deployment_date, deployment_notes, verified_by_user_id,
+// verified_on, verification_evidence) alongside the deployment/verification
+// status columns Step 3 added — Step 4 is the validated transition logic
+// over those columns (deployment.ts), not new tables.
+// ---------------------------------------------------------------------------
+
+// FR-REM: one row per vulnerability's remediation effort — who is fixing it,
+// by when, and which release it ships in. Distinct from vulnerabilities.
+// fixation_status, which is the lifecycle state itself; this is the
+// supporting detail around that lifecycle.
+model RemediationRecord {
+  id               BigInt    @id @default(autoincrement())
+  vulnerabilityId  BigInt    @unique @map("vulnerability_id")
+  assignedToUserId BigInt    @map("assigned_to_user_id")
+  assignedOn       DateTime  @map("assigned_on") @db.Date
+  plannedFixDate   DateTime? @map("planned_fix_date") @db.Date
+  actualFixDate    DateTime? @map("actual_fix_date") @db.Date // set automatically when fixation_status reaches Released
+  fixVersionId     BigInt?   @map("fix_version_id") // which ProductVersion the fix ships in
+  fixDescription   String?   @map("fix_description") @db.Text
+  rootCause        String?   @map("root_cause") @db.Text
+
+  vulnerability Vulnerability   @relation(fields: [vulnerabilityId], references: [id], onDelete: Restrict)
+  assignedTo    User            @relation("RemediationAssignee", fields: [assignedToUserId], references: [id], onDelete: Restrict)
+  fixVersion    ProductVersion? @relation(fields: [fixVersionId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@index([assignedToUserId])
+  @@index([fixVersionId])
+  @@map("remediation_records")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1, Step 7 (SRS Section 37.2): VAPT tests, coverage, client findings
+// (Section 14.8 FR-VAPT / M07, Section 14.9 FR-CRV / M08; Domain G, Section
+// 26.9). The SRS's own prose and data-dictionary enums disagree on how many
+// testing types (11 vs. 7) and client-finding statuses (12 vs. 8) exist; the
+// dictionary enum is authoritative here (see "Deferred within Step 7" in
+// CLAUDE.md) since it is what Section 26 itself calls the table-level spec.
+// ---------------------------------------------------------------------------
+
+enum TestType {
+  InternalVapt
+  ExternalVapt
+  CodeReview
+  ClientVapt
+  Scanner
+  ChecklistBased
+  Retest
+}
+
+// BR-021/BR-023: only Completed/RetestingCompleted count toward coverage;
+// PartiallyTested does not. RetestingRequired/RetestingCompleted are reached
+// only through requestRetest/the linked retest's own completion (vapt.ts),
+// never through the generic status update — see assertTestTransition.
+enum TestStatus {
+  Planned
+  InProgress
+  Completed
+  PartiallyTested
+  RetestingRequired
+  RetestingCompleted
+}
+
+enum FindingStatus {
+  Open
+  Linked
+  Rejected
+}
+
+// FR-VAPT-001/FR-VAPT-010: one row per registered test. application_id,
+// product_version_id and environment_id are what BR-021's coverage match
+// (app + env + tested version) is computed against; client_id is required in
+// practice only for ClientVapt (checked in vapt.ts, not a DB constraint,
+// matching the rest of this schema's XOR-style rules).
+model SecurityTest {
+  id                 BigInt     @id @default(autoincrement())
+  testCode           String     @unique @map("test_code") @db.VarChar(20) // TST-yyyy-nnnn
+  title              String     @db.VarChar(200)
+  testType           TestType   @map("test_type")
+  applicationId      BigInt     @map("application_id")
+  productVersionId   BigInt     @map("product_version_id")
+  environmentId      BigInt     @map("environment_id")
+  clientId           BigInt?    @map("client_id")
+  testerName         String     @map("tester_name") @db.VarChar(120)
+  testerOrganization String?    @map("tester_organization") @db.VarChar(120)
+  startDate          DateTime   @map("start_date") @db.Date
+  endDate            DateTime?  @map("end_date") @db.Date // required for Completed/PartiallyTested (ST-3016)
+  status             TestStatus @default(Planned)
+  scopeDescription   String     @map("scope_description") @db.Text
+  reportReference    String?    @map("report_reference") @db.VarChar(255) // required for Completed (ST-3016)
+  validUntil         DateTime?  @map("valid_until") @db.Date // BR-022: set on Completed/RetestingCompleted only
+  // Set when testType = Retest: which test this one is retesting. BR-026's
+  // retest-before-closure gate on Step 4's deployment closure is not wired
+  // (deferred, see CLAUDE.md) — this column only records that a retest
+  // happened, it does not block anything by itself.
+  originalTestId     BigInt?    @map("original_test_id")
+
+  application    Application    @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  productVersion ProductVersion @relation(fields: [productVersionId], references: [id], onDelete: Restrict)
+  environment    Environment    @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  client         Client?        @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  originalTest   SecurityTest?  @relation("TestRetest", fields: [originalTestId], references: [id], onDelete: Restrict)
+  retests        SecurityTest[] @relation("TestRetest")
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  findings             SecurityFinding[]
+  vulnerabilitySources VulnerabilitySource[]
+  clientFindings       ClientFinding[]
+
+  @@index([applicationId, environmentId, productVersionId])
+  @@index([status])
+  @@index([validUntil])
+  @@index([originalTestId])
+  @@map("security_tests")
+}
+
+// FR-VAPT-006: one row per finding on a test. Linking (or creating) a
+// vulnerability from a finding reuses vulnerabilities.service.ts's own
+// duplicate-check-and-create (origin = InternalTest), the same reuse pattern
+// client-findings uses with origin = ClientReported below.
+model SecurityFinding {
+  id               BigInt        @id @default(autoincrement())
+  securityTestId   BigInt        @map("security_test_id")
+  findingReference String        @map("finding_reference") @db.VarChar(40)
+  title            String        @db.VarChar(250)
+  severity         Severity
+  cvssScore        Decimal?      @map("cvss_score") @db.Decimal(3, 1)
+  location         String?       @db.VarChar(255)
+  description      String?       @db.Text
+  status           FindingStatus @default(Open)
+  vulnerabilityId  BigInt?       @map("vulnerability_id") // set once Linked
+
+  securityTest  SecurityTest   @relation(fields: [securityTestId], references: [id], onDelete: Restrict)
+  vulnerability Vulnerability? @relation(fields: [vulnerabilityId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([securityTestId, findingReference])
+  @@index([vulnerabilityId])
+  @@index([severity])
+  @@map("security_findings")
+}
+
+// 8-value DB enum (FR-CRV-005's own prose lists 12 — see the Step 7 section
+// comment above). Rejected is reachable from Received/UnderReview for a
+// finding our assessment disagrees with; Closed is gated by BR-006/FR-CRV-007
+// (closure_evidence_reference always; client_confirmed_on only when
+// clients.confirmation_required) — see assertClientFindingTransition and
+// closeClientFinding in clientFindings.service.ts.
+enum ClientFindingStatus {
+  Received
+  UnderReview
+  Disputed
+  InRemediation
+  FixDelivered
+  RetestPending
+  Closed
+  Rejected
+}
+
+// FR-CRV-001/FR-CRV-008: a client's reported finding. There is no separate
+// "client report" table in Section 26's dictionary — FR-CRV-001's "register a
+// report with many findings" is a bulk-create over this table sharing the
+// same client_id/reported_on, not a second entity (see
+// clientFindings.service.ts's registerClientFindingsBulk). FR-CRV-006's
+// communication-history log has no backing table in the dictionary either
+// and is not implemented (deferred, see CLAUDE.md).
+model ClientFinding {
+  id                       BigInt              @id @default(autoincrement())
+  clientId                 BigInt              @map("client_id")
+  clientReference          String              @map("client_reference") @db.VarChar(80)
+  vulnerabilityId          BigInt              @map("vulnerability_id")
+  instanceId               BigInt?             @map("instance_id") // manual link only (deferred: no auto instance-creation)
+  securityTestId           BigInt?             @map("security_test_id") // set when the finding came from a recorded ClientVapt test
+  clientSeverity           Severity            @map("client_severity") // FR-CRV-003/BR-012: shown dual with vulnerability.internal_severity
+  clientDeadline           DateTime?           @map("client_deadline") @db.Date
+  reportedOn               DateTime            @map("reported_on") @db.Date
+  status                   ClientFindingStatus @default(Received)
+  disputeReason            String?             @map("dispute_reason") @db.Text // required when status = Disputed
+  clientConfirmedOn        DateTime?           @map("client_confirmed_on") @db.Date // required for Closed when client.confirmationRequired
+  closureEvidenceReference String?             @map("closure_evidence_reference") @db.VarChar(255) // required for Closed
+
+  client        Client                      @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  vulnerability Vulnerability               @relation(fields: [vulnerabilityId], references: [id], onDelete: Restrict)
+  instance      AffectedClientInstallation? @relation(fields: [instanceId], references: [id], onDelete: Restrict)
+  securityTest  SecurityTest?               @relation(fields: [securityTestId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  vulnerabilitySources VulnerabilitySource[]
+
+  @@unique([clientId, clientReference])
+  @@index([vulnerabilityId])
+  @@index([clientId, clientDeadline])
+  @@index([status])
+  @@map("client_findings")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1, Step 8 (SRS Section 37.2): third-party integration management
+// (FR-INT, Section 14.14/M13) and database permission register (FR-DB,
+// Section 14.15/M14). See CLAUDE.md's "Deferred within Step 8" for what is
+// intentionally not built (AR-05's Oracle patch level has no backing field
+// anywhere in this schema; bulk privilege import is FR-IMP, deferred since
+// Step 2).
+// ---------------------------------------------------------------------------
+
+enum IntegrationType {
+  PaymentGateway
+  SmsGateway
+  EmailService
+  BankingApi
+  GovernmentApi
+  NidVerificationService
+  BiometricService
+  ExternalAuthenticationService
+  CloudService
+  ThirdPartySdk
+  ErpIntegration
+  ExternalDatabase
+}
+
+enum DataExchangeDirection {
+  Inbound
+  Outbound
+  Bidirectional
+}
+
+enum EncryptionStatus {
+  Enabled
+  NotEnabled
+  Unknown
+}
+
+enum SecurityAssessmentStatus {
+  NotDone
+  InProgress
+  Done
+  Overdue
+}
+
+enum VendorSupportStatus {
+  Supported
+  Unsupported
+  Unknown
+}
+
+enum IntegrationRiskLevel {
+  Low
+  Medium
+  High
+  Critical
+}
+
+// FR-INT-001/002: register a third-party integration and link it to the
+// clients it serves (FR-INT-002's M:N, via IntegrationClient below).
+// riskPoints/riskLevel are derived (BR-035) by integrations.service.ts's
+// recomputeRisk, not entered directly.
+model ThirdPartyIntegration {
+  id                       BigInt                   @id @default(autoincrement())
+  integrationCode          String                   @unique @map("integration_code") @db.VarChar(20) // INT-yyyy-nnnn
+  integrationName          String                   @map("integration_name") @db.VarChar(150)
+  providerName             String                   @map("provider_name") @db.VarChar(150)
+  integrationType          IntegrationType          @map("integration_type")
+  productId                BigInt                   @map("product_id")
+  applicationId            BigInt?                  @map("application_id")
+  apiServiceVersion        String?                  @map("api_service_version") @db.VarChar(40)
+  authenticationMethod     String?                  @map("authentication_method") @db.VarChar(60)
+  dataClassification       DataClassification       @default(Confidential) @map("data_classification")
+  dataExchangeDirection    DataExchangeDirection?   @map("data_exchange_direction")
+  sensitiveDataInvolved    Boolean                  @default(false) @map("sensitive_data_involved")
+  encryptionStatus         EncryptionStatus         @default(Unknown) @map("encryption_status")
+  certificateExpiryDate    DateTime?                @map("certificate_expiry_date") @db.Date
+  vendorSupportStatus      VendorSupportStatus      @default(Unknown) @map("vendor_support_status")
+  securityAssessmentStatus SecurityAssessmentStatus @default(NotDone) @map("security_assessment_status")
+  lastSecurityReviewDate   DateTime?                @map("last_security_review_date") @db.Date
+  knownVulnerabilities     String?                  @map("known_vulnerabilities") @db.Text
+  businessOwnerId          BigInt?                  @map("business_owner_id")
+  technicalOwnerId         BigInt?                  @map("technical_owner_id")
+  dependencyCriticality    BusinessCriticality      @default(Medium) @map("dependency_criticality")
+  alternativeProvider      String?                  @map("alternative_provider") @db.VarChar(150)
+  credentialReference      String?                  @map("credential_reference") @db.VarChar(255) // vault/ticket location only (BR-033)
+  remarks                  String?                  @db.Text
+  riskPoints               Int                      @default(0) @map("risk_points") // derived, BR-035
+  riskLevel                IntegrationRiskLevel     @default(Low) @map("risk_level") // derived, BR-035
+
+  product        Product      @relation(fields: [productId], references: [id], onDelete: Restrict)
+  application    Application? @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  businessOwner  User?        @relation("IntegrationBusinessOwner", fields: [businessOwnerId], references: [id], onDelete: Restrict)
+  technicalOwner User?        @relation("IntegrationTechnicalOwner", fields: [technicalOwnerId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  clients IntegrationClient[]
+
+  @@index([productId])
+  @@index([riskLevel])
+  @@index([certificateExpiryDate])
+  @@map("third_party_integrations")
+}
+
+model IntegrationClient {
+  id            BigInt @id @default(autoincrement())
+  integrationId BigInt @map("integration_id")
+  clientId      BigInt @map("client_id")
+
+  integration ThirdPartyIntegration @relation(fields: [integrationId], references: [id], onDelete: Restrict)
+  client      Client                @relation(fields: [clientId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@unique([integrationId, clientId])
+  @@map("integration_clients")
+}
+
+// DATABASE_TYPE lookup: admin-managed, not a Prisma enum (BR-009) — mirrors
+// TechnologyCategory so a new database engine can be added from
+// Configuration without a code change.
+model DatabaseTypeOption {
+  id   BigInt @id @default(autoincrement())
+  name String @unique @db.VarChar(40)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@map("database_type_options")
+}
+
+// FR-DB-002/BR-032: each account has exactly one type, each with its own
+// default object-creation policy (see lib/databasePrivileges.ts).
+enum DatabaseAccountType {
+  ApplicationRuntime
+  SchemaOwner
+  Deployment
+  Administrative
+  ReportingReadOnly
+  Support
+}
+
+enum DatabaseAccountStatus {
+  Active
+  Disabled
+  Decommissioned
+}
+
+enum PasswordPolicyStatus {
+  Compliant
+  NonCompliant
+  Unknown
+}
+
+enum DatabaseComplianceStatus {
+  NotEvaluated
+  Compliant
+  Violation
+  Exception
+}
+
+// FR-DB-004: privilege types. Create session is modeled as its own Session
+// value, distinct from Create, so BR-029's "CREATE SESSION is a login
+// privilege, not object-creation" carve-out falls out of the type system
+// rather than needing a special case in the prohibited-privilege check
+// (lib/databasePrivileges.ts).
+enum DatabasePrivilegeType {
+  Select
+  Insert
+  Update
+  Delete
+  Execute
+  Create
+  Alter
+  Drop
+  Grant
+  Session
+  AdministrativeRole
+}
+
+// FR-DB-001: unique per-instance identity for a client+product+application+
+// environment's database (BR-001-style uniqueness, one level below the
+// installation it backs).
+model DatabaseInstance {
+  id                BigInt       @id @default(autoincrement())
+  clientId          BigInt       @map("client_id")
+  productId         BigInt       @map("product_id")
+  applicationId     BigInt       @map("application_id")
+  environmentId     BigInt       @map("environment_id")
+  databaseType      String       @map("database_type") @db.VarChar(40) // DATABASE_TYPE lookup value (see DatabaseTypeOption) — admin-managed, not a Prisma enum (BR-009, same pattern as Technology.category)
+  databaseVersion   String?      @map("database_version") @db.VarChar(40) // free text, suggestions on the registration form come from this application's "Database"-role Technology stack entries (same <datalist> pattern as the vulnerability "Affected up to" field) — not a hard FK, since not every instance has a matching tech-stack entry yet
+  instanceReference String?      @unique @map("instance_reference") @db.VarChar(120) // optional — not every instance needs a human reference; Client/Product/Application/Environment already identify it
+  schemaName        String?      @map("schema_name") @db.VarChar(120)
+
+  client      Client      @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  product     Product     @relation(fields: [productId], references: [id], onDelete: Restrict)
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  environment Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  accounts DatabaseAccount[]
+  roles    DatabaseRole[]
+
+  @@index([clientId])
+  @@index([productId])
+  @@map("database_instances")
+}
+
+// FR-DB-002: one account = one type (BR-032). complianceStatus is derived by
+// databasePermissions.service.ts's evaluateCompliance (BR-029/030/055), not
+// entered directly.
+model DatabaseAccount {
+  id                   BigInt                   @id @default(autoincrement())
+  instanceId           BigInt                   @map("instance_id")
+  databaseUsername     String                   @map("database_username") @db.VarChar(120)
+  accountType          DatabaseAccountType      @map("account_type")
+  ownerUserId          BigInt?                  @map("owner_user_id")
+  purpose              String?                  @db.VarChar(500)
+  accountStatus        DatabaseAccountStatus    @default(Active) @map("account_status")
+  passwordPolicyStatus PasswordPolicyStatus     @default(Unknown) @map("password_policy_status")
+  complianceStatus     DatabaseComplianceStatus @default(NotEvaluated) @map("compliance_status")
+  lastReviewDate       DateTime?                @map("last_review_date") @db.Date
+  nextReviewDate       DateTime?                @map("next_review_date") @db.Date // BR-034: default review cycle is 90 days
+  remarks              String?                  @db.Text
+
+  instance DatabaseInstance @relation(fields: [instanceId], references: [id], onDelete: Restrict)
+  owner    User?            @relation("DatabaseAccountOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  directPrivileges DatabasePrivilege[]
+  roleGrants       DatabaseRoleGrant[]        @relation("RoleGrantHolderAccount")
+  reviews          DatabasePermissionReview[]
+
+  @@unique([instanceId, databaseUsername])
+  @@index([accountType])
+  @@index([complianceStatus])
+  @@map("database_accounts")
+}
+
+// FR-DB-003: a role within one instance; roles may grant to other roles
+// (DatabaseRoleGrant below), to any depth (BR-030), cycle-checked in
+// databasePermissions.service.ts before a grant is recorded.
+model DatabaseRole {
+  id         BigInt @id @default(autoincrement())
+  instanceId BigInt @map("instance_id")
+  roleName   String @map("role_name") @db.VarChar(120)
+
+  instance DatabaseInstance @relation(fields: [instanceId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  directPrivileges DatabasePrivilege[]
+  grantsAsHolder   DatabaseRoleGrant[] @relation("RoleGrantHolderRole")
+  grantsAsGranted  DatabaseRoleGrant[] @relation("RoleGrantGrantedRole")
+
+  @@unique([instanceId, roleName])
+  @@map("database_roles")
+}
+
+// FR-DB-003: one edge table for both "account holds role" and "role holds
+// role" grants — the holder is exactly one of accountId/holderRoleId (XOR),
+// validated in the service layer the same way every other status/transition
+// rule in this schema is (see schema header comment), not by a DB check
+// constraint. Only created_at/created_by: a grant is recorded or archived
+// (revoked) wholesale, never edited in place, so it does not carry the rest
+// of DB-C02's columns (same reasoning as DatabasePrivilege below).
+model DatabaseRoleGrant {
+  id            BigInt  @id @default(autoincrement())
+  accountId     BigInt? @map("account_id")
+  holderRoleId  BigInt? @map("holder_role_id")
+  grantedRoleId BigInt  @map("granted_role_id")
+
+  account     DatabaseAccount? @relation("RoleGrantHolderAccount", fields: [accountId], references: [id], onDelete: Restrict)
+  holderRole  DatabaseRole?    @relation("RoleGrantHolderRole", fields: [holderRoleId], references: [id], onDelete: Restrict)
+  grantedRole DatabaseRole     @relation("RoleGrantGrantedRole", fields: [grantedRoleId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime @default(now()) @map("created_at")
+  createdBy  BigInt   @map("created_by")
+  isArchived Boolean  @default(false) @map("is_archived") // revoked
+
+  @@unique([accountId, grantedRoleId])
+  @@unique([holderRoleId, grantedRoleId])
+  @@index([grantedRoleId])
+  @@map("database_role_grants")
+}
+
+// FR-DB-004: a privilege held directly by an account or a role (effective
+// privilege resolution for an account walks its roleGrants transitively —
+// see databasePermissions.service.ts's resolveEffectivePrivileges). The
+// holder is exactly one of accountId/roleId (XOR), validated in the service
+// layer. objectType carries CREATE's object kind (Table/View/Procedure/
+// Trigger/Sequence/Synonym/User/Any) for BR-029's prohibited-CREATE check;
+// left null for privilege types where it doesn't apply.
+model DatabasePrivilege {
+  id            BigInt                @id @default(autoincrement())
+  accountId     BigInt?               @map("account_id")
+  roleId        BigInt?               @map("role_id")
+  privilegeType DatabasePrivilegeType @map("privilege_type")
+  objectType    String?               @map("object_type") @db.VarChar(40)
+  objectName    String?               @map("object_name") @db.VarChar(200)
+
+  account DatabaseAccount? @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  role    DatabaseRole?    @relation(fields: [roleId], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime @default(now()) @map("created_at")
+  createdBy  BigInt   @map("created_by")
+  isArchived Boolean  @default(false) @map("is_archived") // revoked
+
+  @@index([accountId])
+  @@index([roleId])
+  @@index([privilegeType])
+  @@map("database_privileges")
+}
+
+// FR-DB-010/BR-034: append-only periodic-review history, same pattern as
+// DailyStatusUpdate (Step 6) — the record of a review is never edited after
+// the fact, only added to.
+model DatabasePermissionReview {
+  id             BigInt   @id @default(autoincrement())
+  accountId      BigInt   @map("account_id")
+  reviewerId     BigInt   @map("reviewer_id")
+  reviewDate     DateTime @map("review_date") @db.Date
+  findings       String?  @db.Text
+  nextReviewDate DateTime @map("next_review_date") @db.Date
+
+  account  DatabaseAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  reviewer User            @relation("DatabaseReviewReviewer", fields: [reviewerId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  createdBy BigInt   @map("created_by")
+
+  @@index([accountId])
+  @@map("database_permission_reviews")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1, Step 9 (SRS Section 37.2): immediate action and task management
+// (FR-ACT, Section 14.16/M15), in-app notifications (FR-NTF-001 only,
+// Section 14.19/M18), plus the executive dashboard (FR-DSH, M01) and reports
+// (FR-RPT, M16) subset, which reuse existing tables and so add none of their
+// own here. See CLAUDE.md's "Deferred within Step 9" for scope cuts (no
+// AR-05, no nightly recompute job, no FR-ACT-009 configurable SLA — Phase 2
+// in the SRS itself, no FR-NTF-002/004/005/006 — also Phase 2/Should).
+// ---------------------------------------------------------------------------
+
+enum ActionPriority {
+  P1
+  P2
+  P3
+  P4
+}
+
+enum ActionStatus {
+  Open
+  InProgress
+  Blocked
+  Completed
+  Cancelled
+  AutoResolved
+}
+
+// AR-05 (Oracle security patch level) is deliberately absent: no field
+// anywhere in this schema records a patch level, so that rule cannot be
+// evaluated (see CLAUDE.md).
+enum ActionTriggerRule {
+  Manual
+  Ar01
+  Ar02
+  Ar03
+  Ar04
+  Ar06
+  Ar07
+  Ar08
+  Ar09
+  Ar10
+  Ar11
+  Ar12
+  Ar13
+  Ar14
+}
+
+// FR-ACT-001/002: one row per action, manual or automatic. relatedModule/
+// relatedRecordType/relatedRecordId are deliberately not foreign-keyed, the
+// same reasoning as StatusHistory above — an action can point at a
+// Vulnerability, an AffectedClientInstallation, a DatabaseAccount, a
+// ThirdPartyIntegration, a SecurityTest, a RiskAcceptance, or any future
+// entity, and a single FK can't span that. BR-036's de-duplication of open
+// automatic actions (same trigger rule + same record) and BR-037's
+// auto-resolve-on-clear are both enforced in actions.service.ts, not by a
+// DB constraint — the same honest reasoning as DatabaseRoleGrant's holder
+// XOR above, and consistent with "status fields... validated in the
+// service layer" (schema header).
+model Action {
+  id                  BigInt            @id @default(autoincrement())
+  actionCode          String            @unique @map("action_code") @db.VarChar(20) // ACT-yyyy-nnnn
+  actionTitle         String            @map("action_title") @db.VarChar(250)
+  relatedModule       String            @map("related_module") @db.VarChar(40)
+  relatedRecordType   String            @map("related_record_type") @db.VarChar(40)
+  relatedRecordId     BigInt            @map("related_record_id")
+  clientId            BigInt?           @map("client_id")
+  productId           BigInt?           @map("product_id")
+  triggerRule         ActionTriggerRule @default(Manual) @map("trigger_rule")
+  priority            ActionPriority
+  description         String?           @db.Text
+  responsiblePersonId BigInt            @map("responsible_person_id")
+  assignedById        BigInt?           @map("assigned_by_id")
+  dueDate             DateTime          @map("due_date") @db.Date // BR-039 default offset by priority, see lib/actionPriority.ts
+  status              ActionStatus      @default(Open)
+  progressPercentage  Int               @default(0) @map("progress_percentage") @db.SmallInt
+  completionEvidence  String?           @map("completion_evidence") @db.VarChar(500) // required to complete a P1 (FR-ACT-005)
+  remarks             String?           @db.Text
+
+  client            Client?  @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  product           Product? @relation(fields: [productId], references: [id], onDelete: Restrict)
+  responsiblePerson User     @relation("ActionResponsiblePerson", fields: [responsiblePersonId], references: [id], onDelete: Restrict)
+  assignedBy        User?    @relation("ActionAssignedBy", fields: [assignedById], references: [id], onDelete: Restrict)
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  BigInt    @map("created_by")
+  updatedAt  DateTime? @updatedAt @map("updated_at")
+  updatedBy  BigInt?   @map("updated_by")
+  rowVersion Int       @default(0) @map("row_version")
+  isArchived Boolean   @default(false) @map("is_archived")
+
+  @@index([triggerRule, relatedRecordType, relatedRecordId])
+  @@index([status, priority])
+  @@index([responsiblePersonId])
+  @@index([dueDate])
+  @@map("actions")
+}
+
+enum NotificationType {
+  Assignment
+  Deadline
+  Overdue
+  Approval
+  Finding
+  Other
+}
+
+// FR-NTF-001 only (Section 14.19's Must item; everything else in that
+// module is Phase 2/Should, see CLAUDE.md). Append-only (DB-C03) like
+// StatusHistory/AuditLog: readAt is the only column ever set after
+// creation, not a second write path. created_by is nullable because the
+// actions recompute job (no human actor) is the main source of these rows.
+model Notification {
+  id                BigInt           @id @default(autoincrement())
+  recipientUserId   BigInt           @map("recipient_user_id")
+  notificationType  NotificationType @map("notification_type")
+  message           String           @db.VarChar(500)
+  relatedRecordType String?          @map("related_record_type") @db.VarChar(40)
+  relatedRecordId   BigInt?          @map("related_record_id")
+  readAt            DateTime?        @map("read_at")
+
+  recipient User @relation("NotificationRecipient", fields: [recipientUserId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  createdBy BigInt?  @map("created_by")
+
+  @@index([recipientUserId, readAt])
+  @@map("notifications")
+}
