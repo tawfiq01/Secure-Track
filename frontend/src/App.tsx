@@ -1,7 +1,10 @@
 import type { ReactNode } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AuthProvider, useAuth } from "./lib/AuthContext";
+import { BrandingProvider } from "./lib/BrandingContext";
+import { ThemeProvider } from "./lib/ThemeContext";
 import { Login } from "./pages/Login";
+import { AccountPage } from "./pages/AccountPage";
 import { Layout } from "./pages/Layout";
 import { Dashboard } from "./pages/Dashboard";
 import { ProductsPage } from "./pages/ProductsPage";
@@ -23,6 +26,7 @@ import { NotificationsPage } from "./pages/NotificationsPage";
 import { EmployeesPage } from "./pages/EmployeesPage";
 import { MigrationPage } from "./pages/MigrationPage";
 import {
+  ConfigBrandingPage,
   ConfigCategoriesPage,
   ConfigDatabaseTypesPage,
   ConfigDependenciesPage,
@@ -68,6 +72,7 @@ function Routed() {
         <Route path="/notifications" element={<NotificationsPage />} />
         <Route path="/employees" element={<EmployeesPage />} />
         <Route path="/migration" element={<MigrationPage />} />
+        <Route path="/account" element={<AccountPage />} />
         <Route path="/configuration" element={<Navigate to="/configuration/categories" replace />} />
         <Route path="/configuration/categories" element={<ConfigCategoriesPage />} />
         <Route path="/configuration/technologies" element={<ConfigTechnologiesPage />} />
@@ -75,6 +80,7 @@ function Routed() {
         <Route path="/configuration/database-types" element={<ConfigDatabaseTypesPage />} />
         <Route path="/configuration/vulnerability-categories" element={<ConfigVulnerabilityCategoriesPage />} />
         <Route path="/configuration/roles" element={<ConfigRolesPage />} />
+        <Route path="/configuration/branding" element={<ConfigBrandingPage />} />
       </Route>
     </Routes>
   );
@@ -82,8 +88,12 @@ function Routed() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <Routed />
-    </AuthProvider>
+    <ThemeProvider>
+      <BrandingProvider>
+        <AuthProvider>
+          <Routed />
+        </AuthProvider>
+      </BrandingProvider>
+    </ThemeProvider>
   );
 }

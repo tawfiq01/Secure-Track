@@ -3,6 +3,7 @@ import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { AppError, Errors } from "../../lib/errors.js";
 import { assertClientFindingTransition } from "../../lib/clientFindingStatus.js";
+import { assertProductAccess } from "../../lib/productAccess.js";
 import type { Actor } from "../../lib/actor.js";
 import * as vulnerabilitiesService from "../vulnerabilities/vulnerabilities.service.js";
 
@@ -56,6 +57,7 @@ export async function registerClientFinding(input: RegisterClientFindingInput, a
   if (input.vulnerabilityId) {
     const vulnerability = await prisma.vulnerability.findUnique({ where: { id: BigInt(input.vulnerabilityId) } });
     if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();
+    await assertProductAccess(vulnerability.productId, actor);
     vulnerabilityId = vulnerability.id;
   } else {
     if (!input.productId || !input.title || !input.description || !input.category) {
@@ -237,8 +239,9 @@ export async function getClientFinding(id: bigint) {
 export async function disputeClientFinding(id: bigint, reason: string, actor: Actor) {
   if (!reason.trim()) throw Errors.findingDisputeReasonRequired();
 
-  const current = await prisma.clientFinding.findUnique({ where: { id } });
+  const current = await prisma.clientFinding.findUnique({ where: { id }, include: { vulnerability: { select: { productId: true } } } });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertProductAccess(current.vulnerability.productId, actor);
   assertClientFindingTransition(current.status, ClientFindingStatus.Disputed);
 
   return prisma.$transaction(async (tx) => {
@@ -290,8 +293,9 @@ export async function updateStatus(id: bigint, input: { status: ClientFindingSta
     return disputeClientFinding(id, input.reason ?? "", actor);
   }
 
-  const current = await prisma.clientFinding.findUnique({ where: { id } });
+  const current = await prisma.clientFinding.findUnique({ where: { id }, include: { vulnerability: { select: { productId: true } } } });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertProductAccess(current.vulnerability.productId, actor);
   assertClientFindingTransition(current.status, input.status);
 
   return prisma.$transaction(async (tx) => {
@@ -340,8 +344,12 @@ export async function closeClientFinding(
   input: { closureEvidenceReference: string; clientConfirmedOn?: string },
   actor: Actor,
 ) {
-  const current = await prisma.clientFinding.findUnique({ where: { id }, include: { client: true } });
+  const current = await prisma.clientFinding.findUnique({
+    where: { id },
+    include: { client: true, vulnerability: { select: { productId: true } } },
+  });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertProductAccess(current.vulnerability.productId, actor);
   assertClientFindingTransition(current.status, ClientFindingStatus.Closed);
 
   if (!input.closureEvidenceReference?.trim()) throw Errors.closureEvidenceRequired();

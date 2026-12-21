@@ -1,21 +1,32 @@
 :root {
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 
-  --color-bg: #f3f5fa;
+  /* Brand palette follows the logo: black, white, red. Neutrals are true
+     greys (no blue tint) so the red accent is the only hue in the chrome;
+     the status colors below keep their own hues because they carry meaning
+     (severity, compliance), not branding. */
+  --color-bg: #f5f5f6;
   --color-surface: #ffffff;
-  --color-border: #e3e7ef;
-  --color-text: #1a2033;
-  --color-text-muted: #6b7280;
-  --color-text-faint: #9aa3b2;
+  --color-surface-muted: #fafafa;
+  --color-surface-hover: #fbf7f7;
+  --color-border: #e6e6e9;
+  --color-text: #18181b;
+  --color-text-muted: #66666f;
+  --color-text-faint: #9c9ca5;
 
-  --color-primary: #4f46e5;
-  --color-primary-hover: #4338ca;
-  --color-primary-soft: #eef0ff;
+  --color-primary: #c8102e;
+  --color-primary-hover: #a50d26;
+  --color-primary-soft: #fdecef;
+  /* Filled surfaces with white text on them (primary button, active nav):
+     the same red in both themes, since dark mode lightens --color-primary
+     for use as text and white on that lighter red is too low-contrast. */
+  --color-primary-solid: #c8102e;
+  --color-primary-solid-hover: #a50d26;
 
-  --color-sidebar-bg: #11152a;
-  --color-sidebar-text: #aab0c6;
+  --color-sidebar-bg: #0c0c0e;
+  --color-sidebar-text: #a9a9b2;
   --color-sidebar-text-active: #ffffff;
-  --color-sidebar-border: #232a47;
+  --color-sidebar-border: #232326;
 
   --color-danger: #dc2626;
   --color-danger-soft: #fdecec;
@@ -33,9 +44,48 @@
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 16px;
-  --shadow-sm: 0 1px 2px rgba(17, 21, 42, 0.06), 0 1px 1px rgba(17, 21, 42, 0.04);
-  --shadow-md: 0 8px 24px rgba(17, 21, 42, 0.08);
-  --shadow-lg: 0 20px 48px rgba(17, 21, 42, 0.16);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06), 0 1px 1px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.09);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.18);
+}
+
+/* Dark mode: toggled by ThemeContext.tsx, which sets data-theme on <html>
+   and persists the choice in localStorage. Every component already reads
+   color through the custom properties above rather than a hardcoded hex, so
+   overriding them here is the whole theme — no per-component dark-mode
+   styles needed elsewhere. The sidebar/Login shell keep their own
+   always-dark --color-sidebar-* values in both themes, by original design,
+   not something this adds. */
+[data-theme="dark"] {
+  --color-bg: #111113;
+  --color-surface: #1a1a1d;
+  --color-surface-muted: #212125;
+  --color-surface-hover: #201c1d;
+  --color-border: #303035;
+  --color-text: #f1f1f3;
+  --color-text-muted: #a9a9b2;
+  --color-text-faint: #777780;
+
+  --color-primary: #f2616b;
+  --color-primary-hover: #f6858d;
+  --color-primary-soft: rgba(242, 97, 107, 0.18);
+
+  --color-danger: #f87171;
+  --color-danger-soft: rgba(248, 113, 113, 0.16);
+  --color-warning: #fb923c;
+  --color-warning-soft: rgba(251, 146, 60, 0.16);
+  --color-caution: #fbbf24;
+  --color-caution-soft: rgba(251, 191, 36, 0.16);
+  --color-info: #60a5fa;
+  --color-info-soft: rgba(96, 165, 250, 0.16);
+  --color-success: #4ade80;
+  --color-success-soft: rgba(74, 222, 128, 0.16);
+  --color-neutral: #94a3b8;
+  --color-neutral-soft: rgba(148, 163, 184, 0.16);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 1px 1px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.55);
 }
 
 * {
@@ -123,15 +173,51 @@ ul {
   width: 32px;
   height: 32px;
   border-radius: 9px;
-  background: linear-gradient(135deg, #6366f1, #4f46e5);
+  background: linear-gradient(135deg, #e11d3a, #9f0d24);
   color: #fff;
   font-size: 0.9rem;
   font-weight: 800;
   flex-shrink: 0;
 }
 
+.sidebar-brand-logo-img {
+  background: #fff;
+  object-fit: contain;
+  padding: 3px;
+}
+
+.branding-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
+.branding-preview img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.branding-preview-logo {
+  width: 120px;
+  height: 60px;
+}
+
+.branding-preview-favicon {
+  width: 60px;
+  height: 60px;
+}
+
 .sidebar-nav {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-sidebar-border) transparent;
   padding: 1rem 0.75rem;
   display: flex;
   flex-direction: column;
@@ -158,7 +244,7 @@ ul {
 }
 
 .sidebar-nav a.active {
-  background: var(--color-primary);
+  background: var(--color-primary-solid);
   color: #fff;
 }
 
@@ -218,6 +304,13 @@ ul {
 .sidebar-user-role {
   color: var(--color-sidebar-text);
   font-size: 0.75rem;
+}
+
+.sidebar-footer-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
 }
 
 .app-main {
@@ -320,12 +413,18 @@ ul {
 .field select,
 input[type="text"],
 input[type="date"],
+input[type="password"],
+input[type="number"],
+input[type="email"],
+input[type="search"],
 input:not([type]),
+textarea,
 select {
+  max-width: 100%;
   font-family: inherit;
   font-size: 0.92rem;
   color: var(--color-text);
-  background: #fff;
+  background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
   padding: 0.5rem 0.65rem;
@@ -333,8 +432,9 @@ select {
   transition: border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
-.field input:focus,
-.field select:focus {
+input:focus,
+textarea:focus,
+select:focus {
   outline: none;
   border-color: var(--color-primary);
   box-shadow: 0 0 0 3px var(--color-primary-soft);
@@ -378,23 +478,36 @@ select {
 }
 
 .btn-primary {
-  background: var(--color-primary);
+  background: var(--color-primary-solid);
   color: #fff;
+  box-shadow: 0 1px 2px rgba(200, 16, 46, 0.3);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--color-primary-hover);
+  background: var(--color-primary-solid-hover);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn:focus-visible,
+.tab:focus-visible,
+.link-button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
 }
 
 .btn-secondary {
-  background: #fff;
+  background: var(--color-surface);
   color: var(--color-text);
   border-color: var(--color-border);
 }
 
 .btn-secondary:hover:not(:disabled) {
   background: var(--color-neutral-soft);
-  border-color: #cbd3e1;
+  border-color: var(--color-neutral);
 }
 
 .btn-sm {
@@ -457,8 +570,15 @@ select {
 
 .table-wrap {
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
+  margin-bottom: 1.5rem;
+}
+
+.card .table-wrap:last-child {
+  margin-bottom: 0;
 }
 
 table.data-table {
@@ -470,7 +590,7 @@ table.data-table {
 .data-table th {
   text-align: left;
   padding: 0.7rem 1rem;
-  background: #f8fafc;
+  background: var(--color-surface-muted);
   color: var(--color-text-muted);
   font-size: 0.7rem;
   font-weight: 700;
@@ -492,7 +612,7 @@ table.data-table {
 }
 
 .data-table tbody tr:hover {
-  background: #fafbfe;
+  background: var(--color-surface-hover);
 }
 
 .data-table .cell-stack {
@@ -701,8 +821,8 @@ table.data-table {
   align-items: center;
   justify-content: center;
   background:
-    radial-gradient(circle at 20% 20%, rgba(99, 102, 241, 0.18), transparent 45%),
-    radial-gradient(circle at 80% 85%, rgba(79, 70, 229, 0.14), transparent 45%),
+    radial-gradient(circle at 20% 20%, rgba(225, 29, 58, 0.3), transparent 45%),
+    radial-gradient(circle at 80% 85%, rgba(159, 13, 36, 0.26), transparent 45%),
     var(--color-sidebar-bg);
   padding: 1.5rem;
 }
@@ -809,4 +929,237 @@ table.data-table {
   color: #fff;
   font-size: 0.68rem;
   font-weight: 700;
+}
+
+/* ---------- Small polish ---------- */
+
+.stat-card {
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.stat-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+}
+
+img {
+  max-width: 100%;
+}
+
+/* ---------- Responsive ---------- */
+
+/* Phone/tablet top bar (Layout.tsx): hidden on desktop, where the sidebar
+   is always visible. Below 900px the sidebar becomes an off-canvas drawer
+   opened from this bar's menu button. */
+.mobile-topbar,
+.sidebar-backdrop {
+  display: none;
+}
+
+.mobile-topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  color: #fff;
+  font-weight: 800;
+  font-size: 1rem;
+}
+
+.mobile-menu-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-left: -0.5rem;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: #fff;
+  cursor: pointer;
+}
+
+.mobile-menu-button:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.mobile-menu-button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -2px;
+}
+
+@media (max-width: 900px) {
+  .app-shell {
+    display: block;
+  }
+
+  .mobile-topbar {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    height: 56px;
+    padding: 0 1rem;
+    background: var(--color-sidebar-bg);
+    border-bottom: 1px solid var(--color-sidebar-border);
+  }
+
+  .mobile-topbar .nav-badge {
+    margin-left: auto;
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 50;
+    width: min(280px, 86vw);
+    height: auto;
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform 0.2s ease, visibility 0.2s;
+  }
+
+  .sidebar.open {
+    transform: none;
+    visibility: visible;
+    box-shadow: var(--shadow-lg);
+  }
+
+  .sidebar-backdrop.open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(0, 0, 0, 0.55);
+    border: none;
+    padding: 0;
+  }
+
+  .sidebar-nav a {
+    padding: 0.75rem 0.75rem;
+  }
+
+  .app-main {
+    max-width: 100%;
+    padding: 1.25rem 1rem 2.5rem;
+  }
+
+  .page-header {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 640px) {
+  /* 16px stops iOS Safari zooming the page when an input is focused. */
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
+  .page-header h1 {
+    font-size: 1.25rem;
+  }
+
+  .card {
+    padding: 1rem;
+  }
+
+  .form-row {
+    align-items: stretch;
+  }
+
+  .form-row > .field,
+  .form-row > .btn,
+  .form-row > div {
+    flex: 1 1 100%;
+  }
+
+  .field input,
+  .field select,
+  .field textarea,
+  .field-sm input,
+  .field-md input,
+  .field-md select,
+  .field-lg input,
+  .btn-row > input,
+  .btn-row > select {
+    width: 100% !important;
+  }
+
+  .btn-row > input,
+  .btn-row > select {
+    flex: 1 1 100%;
+  }
+
+  .btn {
+    min-height: 2.75rem;
+    white-space: normal;
+  }
+
+  .btn-sm {
+    min-height: 2.25rem;
+  }
+
+  .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+
+  .stat-card-value {
+    font-size: 1.35rem;
+  }
+
+  .detail-grid {
+    grid-template-columns: 1fr;
+    gap: 0.15rem;
+  }
+
+  .detail-grid dd {
+    margin: 0 0 0.6rem;
+  }
+
+  .timeline-item {
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .timeline-time {
+    width: auto;
+  }
+
+  .tabs {
+    overflow-x: auto;
+  }
+
+  .tab {
+    white-space: nowrap;
+  }
+
+  .card-title-row {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .owner-picker-results {
+    max-width: calc(100vw - 3rem);
+  }
+
+  .login-shell {
+    padding: 1rem;
+  }
+
+  .login-card {
+    padding: 1.75rem 1.25rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
 }

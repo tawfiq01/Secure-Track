@@ -1,8 +1,10 @@
 import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { Errors } from "../../lib/errors.js";
-import { verifyPassword } from "./password.js";
+import { hashPassword, validatePasswordPolicy, verifyPassword } from "./password.js";
 import { env } from "../../config/env.js";
+import { isSuperAdmin } from "../../lib/productAccess.js";
+import type { Actor } from "../../lib/actor.js";
 
 export interface AuthenticatedUser {
   id: string;
@@ -10,6 +12,7 @@ export interface AuthenticatedUser {
   displayName: string;
   email: string;
   mfaEnabled: boolean;
+  isSuperAdmin: boolean;
 }
 
 interface LoginContext {
@@ -98,7 +101,43 @@ export async function login(
     displayName: user.displayName,
     email: user.email,
     mfaEnabled: user.mfaEnabled,
+    isSuperAdmin: await isSuperAdmin(user.id),
   };
+}
+
+// Self-service password change: distinct from updateUser's admin-driven
+// password reset (users.service.ts), which sets mustChangePassword true for
+// the next login. This is the user acting on their own account — the
+// current password is re-verified first (not just the live session), and
+// on success mustChangePassword is cleared rather than set.
+export async function changeOwnPassword(actor: Actor, currentPassword: string, newPassword: string): Promise<void> {
+  const user = await prisma.user.findUnique({ where: { id: actor.id } });
+  if (!user || user.isArchived) throw Errors.notFound();
+
+  if (!(await verifyPassword(user.passwordHash, currentPassword))) {
+    throw Errors.invalidValue("Current password is incorrect");
+  }
+  if (currentPassword === newPassword) {
+    throw Errors.invalidValue("New password must be different from the current password");
+  }
+  const policyError = validatePasswordPolicy(newPassword);
+  if (policyError) throw Errors.invalidValue(policyError);
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { passwordHash: await hashPassword(newPassword), mustChangePassword: false, updatedBy: actor.id },
+  });
+
+  // BR-033: never log the password itself, only that a change happened.
+  await writeAuditLog({
+    userId: actor.id,
+    userName: actor.username,
+    moduleCode: "FR-USR",
+    action: "Update",
+    recordType: "User",
+    recordId: actor.id,
+    newValue: { passwordChanged: true },
+  });
 }
 
 export async function getSessionUser(userId: bigint): Promise<AuthenticatedUser | null> {
@@ -110,5 +149,6 @@ export async function getSessionUser(userId: bigint): Promise<AuthenticatedUser 
     displayName: user.displayName,
     email: user.email,
     mfaEnabled: user.mfaEnabled,
+    isSuperAdmin: await isSuperAdmin(user.id),
   };
 }

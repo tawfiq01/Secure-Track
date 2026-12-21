@@ -9,9 +9,11 @@ import {
   type VulnerabilityOrigin,
 } from "../lib/api";
 import { badgeClass, severityTone, statusTone } from "../lib/ui";
+import { useAuth } from "../lib/AuthContext";
 
 // SCR-xx (minimal): vulnerability register list + Quick Add (FR-VUL-001).
 export function VulnerabilitiesPage() {
+  const { user } = useAuth();
   const [vulnerabilities, setVulnerabilities] = useState<Vulnerability[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<VulnerabilityCategory[]>([]);
@@ -35,7 +37,13 @@ export function VulnerabilitiesPage() {
     setVulnerabilities(vulns.items);
     setProducts(prods.items);
     setCategories(cats.items);
-    if (!productId && prods.items[0]) setProductId(prods.items[0].id);
+    if (!productId) {
+      // Quick Add can only create against a product this actor owns (or any,
+      // for a super admin) — createVulnerability enforces the same rule
+      // server-side, so default to one the create will actually succeed for.
+      const myFirstProduct = prods.items.find((p) => user?.isSuperAdmin || p.ownerUserId === user?.id);
+      if (myFirstProduct) setProductId(myFirstProduct.id);
+    }
     if (!category && cats.items[0]) setCategory(cats.items[0].name);
   }
 
@@ -68,6 +76,14 @@ export function VulnerabilitiesPage() {
       setSubmitting(false);
     }
   }
+
+  // Scope the page to products this actor owns (every other product's for a
+  // super admin): createVulnerability already enforces this server-side, and
+  // the list is scoped to match, same convention as the FR-DST instance
+  // picker on the vulnerability detail page.
+  const myProducts = products.filter((p) => user?.isSuperAdmin || p.ownerUserId === user?.id);
+  const myProductIds = new Set(myProducts.map((p) => p.id));
+  const myVulnerabilities = vulnerabilities.filter((v) => user?.isSuperAdmin || myProductIds.has(v.productId));
 
   return (
     <section>
@@ -117,7 +133,8 @@ export function VulnerabilitiesPage() {
           <div className="field field-md">
             <label>Product<span className="required-mark">*</span></label>
             <select value={productId} onChange={(e) => setProductId(e.target.value)} required>
-              {products.map((p) => (
+              {myProducts.length === 0 && <option value="">(you are not a security owner of any product)</option>}
+              {myProducts.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
                 </option>
@@ -132,7 +149,7 @@ export function VulnerabilitiesPage() {
             <label>Discovered on<span className="required-mark">*</span></label>
             <input type="date" value={discoveredOn} onChange={(e) => setDiscoveredOn(e.target.value)} required />
           </div>
-          <button type="submit" className="btn btn-primary" disabled={submitting || !category}>
+          <button type="submit" className="btn btn-primary" disabled={submitting || !category || !productId}>
             {submitting ? "Adding…" : "Quick Add"}
           </button>
         </form>
@@ -156,7 +173,7 @@ export function VulnerabilitiesPage() {
             </tr>
           </thead>
           <tbody>
-            {vulnerabilities.map((v) => (
+            {myVulnerabilities.map((v) => (
               <tr key={v.id}>
                 <td>
                   <Link to={`/vulnerabilities/${v.id}`}>{v.vulnerabilityCode}</Link>
@@ -173,9 +190,13 @@ export function VulnerabilitiesPage() {
                 </td>
               </tr>
             ))}
-            {vulnerabilities.length === 0 && (
+            {myVulnerabilities.length === 0 && (
               <tr className="empty-row">
-                <td colSpan={5}>No vulnerabilities yet — add one above.</td>
+                <td colSpan={5}>
+                  {vulnerabilities.length === 0
+                    ? "No vulnerabilities yet — add one above."
+                    : "No vulnerabilities for a product you own."}
+                </td>
               </tr>
             )}
           </tbody>

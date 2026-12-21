@@ -2,6 +2,7 @@ import { FixationStatus } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { Errors } from "../../lib/errors.js";
+import { assertProductAccess } from "../../lib/productAccess.js";
 import type { Actor } from "../../lib/actor.js";
 
 const MODULE_CODE = "FR-REM";
@@ -23,6 +24,7 @@ export interface AssignRemediationInput {
 export async function assignRemediation(vulnerabilityId: bigint, input: AssignRemediationInput, actor: Actor) {
   const vulnerability = await prisma.vulnerability.findUnique({ where: { id: vulnerabilityId } });
   if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();
+  await assertProductAccess(vulnerability.productId, actor);
   if (vulnerability.fixationStatus === FixationStatus.FalsePositive || vulnerability.fixationStatus === FixationStatus.NonFixable) {
     throw Errors.invalidValue("This vulnerability is marked false positive or non-fixable; there is nothing to remediate");
   }

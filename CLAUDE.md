@@ -67,7 +67,12 @@ still isn't covered for any other register.
 - **Full RBAC scope enforcement (BR-040)** — every Step 2 endpoint only
   requires *being logged in* (`requireAuth`), not a specific permission or
   product/client scope. The role/permission/scope tables exist (Step 1) but
-  nothing checks them yet on these routes.
+  nothing checks them yet on these routes. **Partially resolved later** (by
+  business request, not as part of Step 2 itself): a product's own write
+  surface is now gated by product ownership — see "Product-scoped write
+  access (partial BR-040)" below for what's covered and what still isn't
+  (Clients, Database Permissions, Integrations, Actions, and every other
+  module's writes still have no scope check beyond `requireAuth`).
 - ~~Real version comparison (BR-010)~~ — resolved in Step 3, see
   `backend/src/lib/versionCompare.ts` and the Step 3 deferred list below.
 - **Multi-select "assign product + several environments at once" (FR-CLT-002's
@@ -202,9 +207,7 @@ still isn't covered for any other register.
   edit/archive UI for a category once added (only add is exposed), same
   honest deferral as the other two lookups.
 - **"Affected installations" table shows Product and Component columns** —
-  `VulnerabilityDetailPage.tsx`'s table now has a "Product" column (the
-  vulnerability's own `product.name`, same value every row — a vulnerability
-  belongs to exactly one product, so this isn't per-installation data) and a
+  `VulnerabilityDetailPage.tsx`'s table has a "Product" column and a
   "Component" column, read as the installation's Application name (there is
   no direct per-installation link to one specific `AffectedComponent` — a
   vulnerability's `components` list and its `instances` list are both
@@ -215,6 +218,17 @@ still isn't covered for any other register.
   the `components` table). Backend: `getVulnerability`
   (`vulnerabilities.service.ts`) now includes `application: true` on
   `instances.installation`, alongside the existing `client`/`environment`.
+  ~~The Product column originally just repeated the vulnerability's own
+  `product.name` on every row ("a vulnerability belongs to exactly one
+  product, so this isn't per-installation data")~~ — **resolved, once the
+  Technology-type cross-product match made that wrong**: a Technology-type
+  `AffectedComponent` match can land an instance on another product's
+  installation entirely (see "Product-scoped write access" below), so the
+  Product column now reads `instance.installation.product.name` — the
+  *installation's own* product, which `getVulnerability`'s include already
+  carries per-instance (added for `assertInstallationAccess`'s own use) —
+  instead of the vulnerability's. `InstanceRow`'s now-redundant `productName`
+  prop was removed rather than kept as dead code.
 - **create-from-other-record (FR-VUL-010)** — only the dependency-row source
   is built (`POST /vulnerabilities/:id/instances/from-dependency`).
   Checklist/VAPT-test/client-finding sources don't exist as modules yet
@@ -522,9 +536,12 @@ still isn't covered for any other register.
   itself was created successfully, the account still exists — the error
   says so and points at the account's own detail page to add them by
   hand instead of silently losing the account.
-- **No RBAC on "who may register a database account/instance or review
-  privileges"** — same carried-over gap as every prior step: `requireAuth`
-  only, no role or scope check (BR-040 is globally deferred since Step 2).
+- ~~No RBAC on "who may register a database account/instance or review
+  privileges"~~ — **resolved later, by business request**: this module's
+  writes are now gated by product ownership, the same partial-BR-040 slice
+  described in "Product-scoped write access" below. Full RBAC
+  (role/permission matrix) is still not wired to any route anywhere in the
+  app — only this product-ownership check.
 - **No bulk import of database privilege grants** — every role/privilege
   row is created one API call at a time, matching Step 2's bulk-import
   deferral (FR-IMP) for the registers.
@@ -582,6 +599,264 @@ still isn't covered for any other register.
   integrations list shows linked clients read-only, but there is no form to
   create or remove a link from the UI; that has to be done via the API
   directly for now.
+
+## Product-scoped write access (partial BR-040)
+
+By business request, not as part of the original 10-step roadmap: a
+product's own write surface is now restricted to that product's security
+owner (`Product.ownerUserId`) or a Super Administrator — "security owner
+can add/edit everything for their own product, not for someone else's
+product; super admin can do anything." This is a deliberately scoped slice
+of BR-040, not the SRS's full permission/scope matrix (`Permission`/
+`RolePermission` still have no admin UI and are never read for this).
+
+- **Mechanism**: `backend/src/lib/productAccess.ts`. `isSuperAdmin(userId)`
+  checks for an active `UserRole` row pointing at the Role whose `code` is
+  `SUPER_ADMIN` (the same seeded role/mapping Configuration → Roles already
+  manages). `assertOwnerOrAdmin(ownerUserId, actor)` is the pure check (no
+  query) for when the caller already has the owner id in hand;
+  `assertProductAccess(productId, actor)`, `assertApplicationAccess
+  (applicationId, actor)` and `assertInstallationAccess(installationId,
+  actor)` each resolve down to a product (`Application.productId` directly;
+  `ClientInstallation.productId` directly — both already columns on those
+  rows, no extra join needed) and call it. Every check throws
+  `Errors.forbidden()` (ST-2001, 403) on failure, surfaced by the frontend's
+  existing `ApiError`/`err.problem.title` pattern with no frontend changes
+  needed. Read access (every `GET`) is completely unchanged — this only
+  gates writes, per the business's own framing ("ভিউ সবসময় খোলা").
+- **`AffectedClientInstallation`/instance-level actions are gated by the
+  *installation's* own product, not the vulnerability master record's
+  product** — these can differ: `identifyAffectedInstallations`'s
+  Technology-type component match (and `InstallationTechnology`'s underlying
+  query) was already cross-product by construction, with no `productId`
+  filter, so a vulnerability filed against Product A's Tomcat can legitimately
+  match an installation that belongs to Product B, if B happens to run the
+  same Tomcat version. `assertInstallationAccess` is what's used for
+  `updateDeploymentStatus`/`updateVerificationStatus`/`updateConfirmationStatus`/
+  `markInstanceNotApplicable` (`vulnerabilities.service.ts`), `acceptRisk`/
+  `revokeAcceptance` (`riskAcceptance.service.ts`), `postDailyStatusUpdate`
+  (`dailyStatus.service.ts`), and `assignInstanceOwner` (`ownership.service.ts`).
+- **New: an auto-identified (or manually attached, via the dependency-row
+  path) instance now gets an owner at creation, and that owner gets
+  notified** — closing a real gap `identifyAffectedInstallations` always
+  had (it created instances with `ownerUserId` left null, and nothing
+  notified anyone). Both `identifyAffectedInstallations` and
+  `createInstanceFromDependencyRow` now resolve the *installation's own
+  product*'s `ownerUserId` and set it on the new `AffectedClientInstallation`
+  row, then (if that owner exists) call `notifications.service.ts`'s
+  `notify()` with `NotificationType.Assignment`, inside the same
+  transaction as the instance's creation. This is exactly the scenario the
+  business described: a vulnerability filed against one product whose
+  affected Technology is also used by another product's installation now
+  automatically assigns that *other* product's own owner, who finds out via
+  a notification instead of by chance. Verified live against real
+  dev-DB data (`InstallationTechnology` rows already had Apache Tomcat
+  9.0.65 shared across products LoanFlow/Mobile banking/AML): a throwaway
+  vulnerability + Technology-type `AffectedComponent` on LoanFlow (owner
+  user 1), run through `identifyAffectedInstallations`, produced instances
+  on all three products' installations — the one landing on AML's
+  installation got `ownerUserId` = AML's real owner (user 272, not
+  LoanFlow's owner 1), plus a real `Notification` row for user 272 — then
+  the whole thing (vulnerability, instances, notifications, status history,
+  audit rows) was deleted again.
+- **What's gated, concretely** (resolves to the record's own product, per
+  the mechanism above): `products.service.ts` (`createApplication`,
+  `createModule`, `createProductVersion`, `archiveProduct`;
+  `reassignProductOwner` in `ownership.service.ts` is gated by the
+  *current* owner, not a new-owner check); `releases.service.ts`
+  (`publishRelease`); `technologies.service.ts`
+  (`attachApplicationTechnology`, `archiveApplicationTechnology`);
+  `dependencies.service.ts` (`attachApplicationDependency`);
+  `vulnerabilities.service.ts` (`createVulnerability`, `updateSeverity`,
+  `updateFixationStatus`, `addSource`, `addAffectedComponent`,
+  `archiveAffectedComponent`, `identifyAffectedInstallations`,
+  `createInstanceFromDependencyRow`, and the four instance-action functions
+  above); `remediation.service.ts` (`assignRemediation`);
+  `riskAcceptance.service.ts` (`acceptRisk`, `revokeAcceptance` — not
+  `expireAcceptances`, a system-wide batch sweep, same reasoning as below);
+  `dailyStatus.service.ts` (`postDailyStatusUpdate`); `ownership.service.ts`
+  (all three reassignment functions); `vapt.service.ts` (`registerTest`,
+  `updateTestStatus`, `requestRetest`, `addFinding`,
+  `linkFindingToVulnerability` — `createVulnerabilityFromFinding` needs no
+  check of its own, since it only calls two already-gated functions);
+  `clientFindings.service.ts` (`registerClientFinding` when linking to an
+  *existing* vulnerability — creating a new one is already covered by
+  `createVulnerability`'s own check — plus `disputeClientFinding`,
+  `updateStatus`, `closeClientFinding`). **Added later, by a further
+  business request**: the entire Database Permissions module (FR-DB,
+  `databasePermissions.service.ts`) — `registerInstance` (gated by the
+  submitted `productId` directly, before the instance exists to resolve a
+  product from), `registerAccount`, `registerRole`, `grantRoleToAccount`,
+  `grantRoleToRole`, `revokeRoleGrant`, `addPrivilege`, `revokePrivilege`
+  and `recordReview` — each resolving to its instance's own `productId` via
+  a new `assertDatabaseInstanceAccess()` helper in `productAccess.ts`
+  (`DatabaseInstance` already carries `productId` directly, no `Application`
+  join needed, unlike `assertApplicationAccess`). `createDatabaseType`
+  stays ungated — it's a global lookup with no owning product, same as
+  `TechnologyCategory`/`VulnerabilityCategory` below.
+- **What's deliberately NOT gated, and why**: every `GET`/list/read endpoint
+  (unchanged, per the business's own scope decision); `createProduct` itself
+  (anyone logged in can still create a product and become its owner, same
+  as always — there is no "who may create a product" rule to enforce yet);
+  all global master data with no single owning product — the Technology/
+  Dependency *catalogs* themselves (`createTechnology`,
+  `createTechnologyVersion`, `createDependency`, `createTechnologyCategory`,
+  `createVulnerabilityCategory`), `TechnologyCategory`/`VulnerabilityCategory`/
+  `DatabaseTypeOption`/`Environment` lookups, `Role`/`Permission`/`User`
+  management, and `Client` itself (a client can be licensed to many
+  products, so there is no one product to resolve it to); Integrations
+  (Step 8), Actions (Step 9), Notifications, Dashboard and Reports modules
+  — none of these were named in either business request, so they keep
+  their original `requireAuth`-only gate, same carried-over gap as before;
+  `listOverdueInstances`, `expireAcceptances`, `POST /actions/recompute`
+  and every other manually-triggered batch sweep (gating these would make
+  them unusable by anyone but a super admin, defeating their "anyone can
+  run the housekeeping job" design); `clients.service.ts` in its entirety,
+  including installation creation (`createInstallation`) and
+  `overrideClientDependencyVersion`) — a client-installation assignment
+  reads as a client-relationship action more than a product-ownership one,
+  and it wasn't named in the request either way.
+- **Verified**: `tsc --noEmit` clean on both backend and frontend; a direct
+  script exercising `assertProductAccess`/`assertOwnerOrAdmin`/
+  `isSuperAdmin` confirmed the non-owner-non-admin-rejected,
+  owner-on-own-product-allowed, and super-admin-bypass-even-on-someone-
+  else's-product cases, plus one end-to-end check through
+  `createApplication` itself (rejected for a non-owner); the cross-product
+  auto-assign-and-notify scenario above was verified against real
+  `InstallationTechnology` data, not synthetic fixtures, then fully cleaned
+  up.
+
+### Frontend follow-up: proactive scoping, not just 403-on-submit
+
+The write-gating above is enforced server-side regardless of the frontend,
+but by itself it only surfaces as a rejected submit — the picker/list still
+*offered* a product or installation the actor couldn't act on. A later pass
+added matching frontend-side filtering so the UI doesn't offer what the
+backend would refuse, on the two screens asked for so far:
+
+- **`GET /auth/me` (and `POST /auth/login`) now also return `isSuperAdmin`**
+  on the session user (`AuthenticatedUser` in `auth.service.ts`, computed via
+  `productAccess.ts`'s own `isSuperAdmin()` — no separate logic) —
+  `frontend/src/lib/api.ts`'s `SessionUser` carries it too, so any page can
+  read `useAuth().user.isSuperAdmin` without its own round trip.
+- **`getVulnerability`'s instance include now also carries the installation's
+  own `product: { id, name, ownerUserId }`** (`vulnerabilities.service.ts`) —
+  needed because the governing product for an instance is the
+  *installation's*, not always the vulnerability's (same cross-product-match
+  case as above), so the frontend can't just compare against
+  `vulnerability.product`.
+- **`VulnerabilityDetailPage.tsx`'s "Daily status updates (FR-DST)"
+  Installation picker** now only lists instances whose installation's product
+  the actor owns (or every instance, for a super admin) — a plain
+  `myInstances` filter over `vulnerability.instances`, matching exactly what
+  `postDailyStatusUpdate`'s own `assertInstallationAccess` would allow. The
+  default-selected instance on load picks from that same filtered set. If a
+  vulnerability has affected instances but none on the actor's own product,
+  the card shows an explanatory message instead of a dead-end picker.
+- **`VulnerabilitiesPage.tsx`'s Quick Add "Product" dropdown and the list
+  below it** are both scoped the same way: `myProducts` (owned by the actor,
+  or every product for a super admin) drives the dropdown's options and its
+  default selection, and `myVulnerabilities` (`vulnerabilities` filtered to
+  `myProducts`) is what actually renders in the table — `listVulnerabilities`/
+  `listProducts` themselves are unchanged (still open reads, per the
+  business's own "ভিউ সবসময় খোলা" framing), this is frontend-only filtering
+  on top of them.
+- **A new vulnerability's owner now defaults to its product's own security
+  owner, not null** — `createVulnerability`'s `ownerUserId` falls back to
+  `product.ownerUserId` when the caller doesn't pass one explicitly (the
+  Quick Add form never has). This matters specifically for the super-admin
+  case: `createVulnerability` already only requires being the product's
+  owner *or* a super admin, so a super admin creating on behalf of a product
+  they don't own now correctly assigns that product's real owner, not
+  themselves. Reassignment afterward still goes through the existing
+  `OwnerControl`/`reassignVulnerabilityOwner` path
+  (`VulnerabilityDetailPage.tsx` already had this wired for the vulnerability
+  itself, separately from the per-instance owner control) — nothing new was
+  needed there.
+- **Verified**: `tsc --noEmit` clean on both backend and frontend both times;
+  a direct-service-call script confirmed a vulnerability created for a real
+  owned product picked up that product's `ownerUserId` as its own, then the
+  throwaway row (and its status-history/audit rows) was deleted again.
+  `isSuperAdmin: false/true` and the new `installation.product` shape were
+  both confirmed against real session/vulnerability data the same way.
+- **`DatabasePermissionsPage.tsx`, added in a later, separate request** ("in
+  Database permissions, the same security owner should only get their own
+  product, and be able to add there") — scoped the same way, but against
+  three lists instead of one, since the page has no single flat Product
+  dropdown: `myClientProducts` (this client's licensed products filtered to
+  `cp.product.ownerUserId === actor.id`, or every licensed product for a
+  super admin) drives the "Register database instance" form's Product
+  dropdown and its default selection — `onClientChange` now defaults
+  Product to the first one the actor owns among that client's licensed
+  products instead of unconditionally the first licensed one, and the
+  dropdown shows an explanatory option ("you are not the security owner of
+  any product licensed to this client") rather than a silently-wrong
+  default when none match; `myProductIds` (built from a fresh
+  `api.listProducts()` fetch, since `DatabaseInstance`/`DatabaseAccount`
+  carry `productId`/`instance.productId` but not the product's
+  `ownerUserId` itself) drives `myInstances`/`myAccounts`/
+  `myOverdueReviews` — the instance table, the "Register account" form's
+  Instance dropdown (with its own default selection and explanatory empty
+  option), the accounts table, and the overdue-reviews list are all
+  filtered to it. `registerDatabaseType` (the Database type lookup) is
+  unaffected either way — it was never product-scoped.
+- **The Client dropdown on this same form, scoped in a third, immediately
+  following request** ("same page e Client* sudhu show korbe jekhane
+  security owner er product ase" — only show clients where the security
+  owner's product exists): unlike Product/Instance above, this couldn't be
+  filtered client-side from data the page already had, since `clientProducts`
+  is only ever loaded for the *currently selected* client
+  (`loadClientProducts`/`getClient`), not for every client up front, and
+  fetching every client's detail to check would be an N+1 the project
+  otherwise only tolerates for a single record's own bounded data (e.g.
+  Step 7's coverage-gap computation), not for a page's whole Client
+  dropdown on every load. Instead, `listClients` (`clients.service.ts`)
+  gained an optional `productIds` filter —
+  `clientProducts: { some: { isArchived: false, productId: { in } } }` —
+  exposed as `GET /clients?productIds=1,2,3` (comma-separated ids,
+  parsed in `clients.routes.ts`); `listClients` itself stays a plain read
+  with no actor/ownership logic of its own, same as every other list
+  endpoint — the filter is just a join condition the caller supplies.
+  `DatabasePermissionsPage.tsx`'s `reload()` now fetches products first,
+  computes `ownedProductIds` from them, then calls
+  `api.listClients(user.isSuperAdmin ? undefined : { productIds:
+  ownedProductIds })` — a super admin still sees every client, unfiltered.
+  The dropdown shows an explanatory empty option ("no clients licensed to a
+  product you own") instead of an empty, silently-broken select when the
+  filtered list comes back empty. The Product dropdown's own
+  `myClientProducts` filter (above) is still needed on top of this — a
+  client can be licensed to several products, so narrowing *which* clients
+  appear doesn't by itself narrow *which* of a shown client's licensed
+  products the actor owns.
+- **Not done, and not asked for**: no other list/picker in the app was
+  scoped this way yet (e.g. VAPT tests, client findings, remediation,
+  Integrations) — only the three screens named across these three requests.
+  `listDatabaseInstances`/`listDatabaseAccounts`/`listOverdueDatabaseReviews`/
+  `listProducts` themselves remain open reads; `listClients` remains an open
+  read too — its new `productIds` filter is just an optional join condition
+  a caller may supply, not an actor/ownership check of its own, so calling
+  `GET /clients` directly with someone else's product ids still works (same
+  "scoping lives in the frontend, not the read endpoint" convention as
+  every other list here) — only this page's own rendering was changed.
+  `DatabaseAccountDetailPage.tsx` (role grants, direct
+  privileges, reviews on one already-registered account) was **not** given
+  the same proactive frontend disabling — its write actions are already
+  rejected server-side for a non-owner (same `assertDatabaseInstanceAccess`
+  gate), but the page itself doesn't yet hide or disable those forms for an
+  actor who navigates there without owning the account's product; that
+  page would need its own `getAccount`/`getInstance` include of the
+  product's `ownerUserId` (the same shape `getVulnerability`'s
+  `instance.product` addition above already established) to do that, which
+  wasn't asked for here. Live direct-service-call verification of the new
+  Database Permissions gating (the same "throwaway row created, access
+  checked, row deleted" pattern used elsewhere in this document) was
+  attempted but the one-off verification script was blocked by this
+  session's own auto-mode classifier before it could run; the gating itself
+  was still confirmed by careful reading of each edited function (the
+  access check is inserted before each mutation, resolving the same
+  `productId` the route's own input or an already-fetched row carries) and
+  by a clean `tsc --noEmit` plus a clean dev-server hot-reload with no
+  runtime errors on both the backend and frontend.
 
 ## Employee Import (FR-IMP) — the first bulk import built in this project
 
@@ -969,6 +1244,232 @@ Edit button per row), and an Activate/Deactivate button per row.
   carried-over gap as everywhere else, no RBAC (`requireAuth` only — any
   logged-in user can add, edit or deactivate any employee, including
   reactivating a locked-out account).
+
+## Configuration -> Branding (logo + favicon)
+
+Not one of the SRS's own numbered requirements — a later business-requested
+addition, same pattern as Roles and Employee add/edit above. Lets a Super
+Administrator change the sidebar/Login-page logo and the browser tab's
+favicon, app-wide, with no restart.
+
+- **Storage: a data: URL in `system_settings`, not a file on disk or a new
+  table** — `system_settings` (`SystemSetting` in schema.prisma) existed
+  unused since Step 1, the same way `ImportJob` sat unused until FR-IMP. Two
+  rows, keyed `branding.logo`/`branding.favicon`, each holding a JSON
+  `{ dataUrl, mimeType }` — the uploaded image re-encoded server-side as
+  base64 straight into the data: URL the frontend's `<img src>`/`<link
+  rel="icon" href>` consumes directly. No disk write, no static-file route,
+  no blob store: the app stays one deployable unit (CN-01) with everything
+  in Postgres. "Remove" soft-archives the row (BR-042) rather than deleting
+  it; re-uploading un-archives the same row rather than creating a new one,
+  so its full history of past images stays in the audit log either way.
+- **`backend/src/modules/branding/`** (`branding.service.ts` +
+  `.routes.ts`, registered in `app.ts`). `GET /branding` is the one
+  genuinely public (no `requireAuth`) read endpoint anywhere in this app —
+  the Login page renders the logo/favicon before any session exists, so it
+  can't sit behind auth like everything else does. **This needed a specific
+  registration-order fix**: every other `/api/v1` router applies
+  `requireAuth` as router-level `.use()` middleware with no sub-path (e.g.
+  `usersRouter.use(requireAuth)`), and since all these routers share the
+  same `/api/v1` mount prefix, Express runs each one's blanket middleware
+  for *any* path under that prefix as soon as it's reached — regardless of
+  whether that router has a matching route for the request. An unauthenticated
+  `GET /branding` was being rejected by `usersRouter`'s own `requireAuth`
+  before Express ever got to `brandingRouter`'s own (unprotected) route for
+  it, purely because `usersRouter` happened to be registered first. Fixed by
+  registering `brandingRouter` immediately after `authRouter`, before every
+  other `/api/v1` router — `app.ts` has a comment explaining why. The write
+  routes (`POST`/`DELETE /branding/logo`, `POST`/`DELETE /branding/favicon`)
+  still gate themselves individually with `requireAuth`, same as any other
+  route; this ordering fix only matters for the one public `GET`.
+- **Only a Super Administrator may change it** (`isSuperAdmin()` from
+  `productAccess.ts`, the exact same check Products/Vulnerabilities/etc.
+  already use for their own owner-or-admin gate) — this isn't
+  product-scoped (there is no one product to resolve a global setting to),
+  so it's gated to admin-only rather than owner-or-admin. Read access stays
+  fully open, including unauthenticated.
+- **Upload is multipart (`multer`, memory storage), not a base64 JSON
+  body** — same mechanism as FR-IMP's CSV/Excel imports, reused rather than
+  inventing a second upload pattern; capped at 1 MB raw per image
+  (deliberately far below FR-IMP's 10 MB — that's a one-time data file,
+  this is fetched on every single page load including Login, so kept small).
+  Accepted: PNG, JPEG, SVG, WebP, ICO (`image/x-icon`/
+  `image/vnd.microsoft.icon`); anything else is rejected with
+  `Errors.invalidValue()`.
+- **Frontend: `BrandingContext.tsx` + `BrandMark.tsx`** —
+  `BrandingProvider` (wraps the whole app in `App.tsx`, outside
+  `AuthProvider` since branding doesn't depend on auth) fetches `GET
+  /branding` once and also keeps a `<link rel="icon">` element in
+  `index.html`'s `<head>` in sync with the favicon setting (index.html ships
+  with no favicon tag of its own, so the provider creates one on first use).
+  `BrandMark` is the small shared component — just the icon/mark, not the
+  "SecureTrack" text alongside it, since `Layout.tsx`'s sidebar and
+  `Login.tsx` each style that text differently — that both now use in place
+  of the old hardcoded "ST" badge; it renders the configured logo `<img>`
+  once one is set, falling back to the original "ST" mark otherwise.
+  `ConfigBrandingPage` (`ConfigurationPage.tsx`, alongside its sibling
+  Config*Page components — same one-file-per-submenu convention as
+  Categories/Technologies/Roles/etc.) is the actual upload/remove UI
+  (nav: Configuration -> Branding); a non-super-admin sees the current
+  logo/favicon but with the file input and Remove button disabled and an
+  explanatory note, proactive UX rather than only a 403 on submit, same
+  pattern as this session's other ownership-scoped screens.
+- **Verified**: `tsc --noEmit` clean on both sides. End-to-end over real
+  HTTP (not just direct service calls): logged in as the seeded admin,
+  uploaded a real PNG as the logo via multipart, confirmed `GET /branding`
+  reflected it, deleted it (204), confirmed `GET /branding` returned to
+  `{logo: null, favicon: null}`. Also verified directly against the service
+  functions: a non-super-admin's `setLogo` call rejected with `ST-2001`: an
+  unsupported mimetype (`text/plain`) rejected with a clear message; a
+  super admin's call succeeded and `getBranding()` reflected it; clearing
+  returned it to `null`. **Not independently verified in an actual browser**
+  (no Playwright/browser-automation tool was available this session) — the
+  sidebar/Login logo swap and the live favicon update are wired correctly
+  by inspection and by the same data flow confirmed over HTTP, but were not
+  visually confirmed rendering in a real page.
+
+## Self-service password change
+
+Not one of the SRS's own numbered requirements — a later business-requested
+addition ("user can change password"). Distinct from `users.service.ts`'s
+admin-driven `updateUser` password reset (which sets `mustChangePassword:
+true` for the next login, since an admin is picking the password on someone
+else's behalf) — this is the user acting on their own account.
+
+- **`changeOwnPassword`** (`backend/src/modules/auth/auth.service.ts`,
+  `PUT /auth/me/password`, `auth.routes.ts`) re-verifies the *current*
+  password first (not just the live session — the request body must include
+  it), rejects a new password identical to the current one, then runs it
+  through the same `validatePasswordPolicy` every other password path uses,
+  surfacing that function's own specific message (e.g. "Password must be at
+  least 12 characters") via `Errors.invalidValue()` rather than the generic
+  `Errors.passwordPolicy()` — matching `users.service.ts`'s own precedent for
+  the same reason (a specific message is more useful than a generic one).
+  On success, `mustChangePassword` is cleared (the user just chose their own
+  password, so there's nothing left to force), and the audit log entry
+  records only `{ passwordChanged: true }` — never the password itself
+  (BR-033).
+- **Frontend**: `frontend/src/pages/AccountPage.tsx` (route `/account`,
+  linked from the sidebar footer in `Layout.tsx` as "Change password",
+  alongside the new theme toggle below) — current/new/confirm password
+  fields, confirms the two new-password fields match client-side before
+  calling `api.changeOwnPassword`, surfaces the backend's error message
+  as-is (no separate client-side policy hint, matching every other form in
+  this app that defers to the backend's own validation message).
+- **Verified live over real HTTP** (`curl`, cookie jar as a relative-path
+  file inside `backend/`, deleted afterward — an absolute `/tmp/...` path
+  failed curl with exit code 26 in this Windows/Git-Bash environment, a
+  relative path inside the project didn't): wrong current password → 422
+  ST-2203 "Current password is incorrect"; weak new password → 422 ST-2203
+  with the specific policy message, not the generic one; a correct change
+  → 204, old password then rejected (401 ST-1001), new password accepted;
+  then reverted back to the original seeded password the same way, so the
+  dev database was left exactly as it started. `tsc --noEmit` clean on both
+  backend and frontend.
+- **Not done, and not asked for**: no UI enforcement of the pre-existing
+  `mustChangePassword` flag (e.g. forcing this form on login when it's
+  true) — that flag's only consumer remains whatever already read it before
+  this feature existed; this feature only adds a way to clear it voluntarily.
+
+## Light/dark mode
+
+Also business-requested, not an SRS item ("light and dark mode thakbe").
+The entire app's styling already flowed through CSS custom properties
+defined once in `:root` (`frontend/src/styles/global.css`) — `--color-bg`,
+`--color-surface`, `--color-border`, `--color-text*`, `--color-primary*`,
+every status color and its `-soft` variant, `--shadow-*` — so a dark theme
+is a single `[data-theme="dark"]` override block, not per-component work.
+
+- **`frontend/src/lib/ThemeContext.tsx`**: `ThemeProvider`/`useTheme()`
+  (same provider-context shape as `BrandingContext.tsx`/`AuthContext.tsx`),
+  wrapping the whole app in `App.tsx` (outermost, alongside `BrandingProvider`/
+  `AuthProvider` — independent of both). Theme is `"light" | "dark"`,
+  persisted to `localStorage`, with a `prefers-color-scheme` fallback on
+  first load before anything is saved. Sets `data-theme` on
+  `document.documentElement`, which `global.css`'s override block reads.
+- **Toggle**: a sun/moon icon button in the sidebar footer (`Layout.tsx`,
+  above "Sign out"), switching instantly, no page reload — there is no
+  dedicated settings page for this, same "simplest typical UX" reasoning as
+  the rest of this app's small, inline controls.
+- **The sidebar and the Login page's shell gradient deliberately keep their
+  own always-dark `--color-sidebar-*` colors in both themes** — they were
+  already dark by original design before any theming work existed, so the
+  dark-theme override block does not touch them. The Login page itself
+  still reflects the active theme correctly with no changes of its own,
+  since `.login-card` already read `var(--color-surface)` rather than a
+  hardcoded color — only the shell's background behind the card stays
+  constant.
+- **Four hardcoded colors that bypassed the variable system were converted
+  so the theme override actually reaches them**: `.data-table th`'s and
+  `.data-table tbody tr:hover`'s backgrounds now read two new variables,
+  `--color-surface-muted`/`--color-surface-hover` (added to both `:root`
+  and the dark block); `.field input/select`'s and `.btn-secondary`'s
+  backgrounds now read `var(--color-surface)` instead of a literal `#fff`.
+  `.btn-secondary:hover`'s border color was also switched from a literal
+  light gray to `var(--color-neutral)`, which otherwise would have rendered
+  as a near-invisible light border in dark mode. Every other hardcoded
+  color left in the file (sidebar text/hover/active, `.btn-primary`'s white
+  label text, the notification badge's white text) sits on a background
+  that is itself always-dark or always-saturated in both themes by design,
+  so it was left alone.
+- **Verified**: `tsc --noEmit` clean on both backend and frontend; the
+  frontend dev server's own HMR log showed no error after the final state
+  of all edits (one transient "useTheme must be used within ThemeProvider"
+  during the edit sequence itself, before `App.tsx`'s `ThemeProvider` wrap
+  was applied — resolved by the next HMR update, not a real bug). **Not
+  independently visually confirmed in an actual browser** — same honest
+  limitation as the Branding feature above (no browser-automation tool
+  available this session): the toggle, persistence, and override block are
+  wired correctly by inspection and by a clean dev-server reload, but were
+  not screenshotted.
+- **Not done, and not asked for**: no per-user server-side preference (it's
+  `localStorage` only, so it doesn't follow a user between browsers/devices
+  the way other settings in this app do); no "system" third option beyond
+  the one-time initial fallback — once toggled, the explicit choice always
+  wins over `prefers-color-scheme`.
+
+## Brand theme (black/white/red) and responsive layout
+
+Business-requested, not an SRS item: recolor the app to match the logo
+(black, white, red), replace the Login page's blue-on-black with
+red-on-black, and make every page usable on phone/tablet. All of it lives
+in `frontend/src/styles/global.css` plus a small change to `Layout.tsx` —
+no page component was restyled individually.
+
+- **Palette**: `--color-primary` is now a brand red (`#c8102e`; a lighter
+  `#f2616b` in dark mode, where it is used as text on dark surfaces) and
+  every neutral (`--color-bg`/`-surface`/`-border`/`-text*`, shadows, the
+  dark-theme block) is a true grey with no blue tint. `--color-sidebar-bg`
+  is near-black. The status colors (danger/warning/caution/info/success/
+  neutral) were deliberately left alone — they encode severity/compliance,
+  not branding.
+- **`--color-primary-solid`** (new) is the fill for anything with white
+  text on it (`.btn-primary`, the active sidebar link). It stays the same
+  red in both themes; only `--color-primary` lightens in dark mode. Use
+  `-solid` for filled surfaces, plain `--color-primary` for text/borders.
+- **Responsive**: below 900px the sidebar is an off-canvas drawer opened
+  from a new `.mobile-topbar` (menu button, brand, unread badge) in
+  `Layout.tsx`; it closes on navigation, on Escape and on backdrop click.
+  Below 640px, `.form-row` fields and buttons stack full-width (overriding
+  the fixed `.field-sm/md/lg` widths and inline `style={{ width }}` values
+  with `!important`), `.detail-grid`/`.timeline-item` collapse to one
+  column, `.stat-grid` goes to two columns, and inputs are 16px so iOS
+  doesn't zoom on focus. Wide tables scroll inside `.table-wrap` rather
+  than being reflowed. `.sidebar-nav` now scrolls on short screens.
+- **Small fixes made along the way**: the shared input styling now also
+  covers `password`/`number`/`email`/`search` inputs and `textarea` (the
+  Login password field was previously browser-default styled), focus rings
+  apply to every input and to buttons/links via `:focus-visible`, and
+  `.table-wrap` has a surface background and bottom margin.
+- **Verified in a real browser** (headless Chrome driven over the DevTools
+  protocol by a throwaway script, logged in as the seeded admin): 18 routes
+  checked at 390px and 768px wide with no horizontal page overflow on any;
+  screenshots of Login, Dashboard, Vulnerabilities and Database permissions
+  at phone/tablet/desktop sizes, the open mobile drawer, and dark mode were
+  reviewed. This also covers the visual check the Light/dark mode and
+  Branding sections above say was missing. Detail pages (`/products/:id`,
+  `/vulnerabilities/:id`, etc.) were not individually screenshotted — they
+  use the same classes, but their wider inline tables were not looked at.
 
 ## Conventions carried over from the SRS (Section 24.1)
 

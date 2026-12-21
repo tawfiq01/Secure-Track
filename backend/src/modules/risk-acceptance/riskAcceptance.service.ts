@@ -3,6 +3,7 @@ import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { Errors } from "../../lib/errors.js";
 import { assertAcceptanceTransition } from "../../lib/acceptance.js";
+import { assertInstallationAccess } from "../../lib/productAccess.js";
 import { assertInstanceWorkflowOpen, reevaluateInstanceStatus } from "../vulnerabilities/vulnerabilities.service.js";
 import type { Actor } from "../../lib/actor.js";
 
@@ -35,6 +36,7 @@ export async function acceptRisk(instanceId: bigint, input: AcceptRiskInput, act
   if (!input.expiresOn) throw Errors.invalidValue("Give an expiry date for this risk acceptance");
 
   const instance = await loadInstance(instanceId);
+  await assertInstallationAccess(instance.installationId, actor);
   assertInstanceWorkflowOpen(instance);
   assertAcceptanceTransition(instance.acceptanceStatus, AcceptanceStatus.Active);
 
@@ -120,6 +122,7 @@ export async function revokeAcceptance(instanceId: bigint, input: RevokeAcceptan
   if (!input.reason.trim()) throw Errors.invalidValue("Give a reason for revoking this risk acceptance");
 
   const instance = await loadInstance(instanceId);
+  await assertInstallationAccess(instance.installationId, actor);
   assertAcceptanceTransition(instance.acceptanceStatus, AcceptanceStatus.Revoked);
 
   const riskAcceptance = await prisma.riskAcceptance.findUnique({ where: { instanceId } });

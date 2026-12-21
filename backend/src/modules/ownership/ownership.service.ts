@@ -1,7 +1,10 @@
+import { NotificationType } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { Errors } from "../../lib/errors.js";
 import { assertActiveUser } from "../../lib/users.js";
+import { assertInstallationAccess, assertOwnerOrAdmin, assertProductAccess } from "../../lib/productAccess.js";
+import { notify } from "../notifications/notifications.service.js";
 import type { Actor } from "../../lib/actor.js";
 
 const MODULE_CODE = "FR-OWN";
@@ -15,6 +18,7 @@ const MODULE_CODE = "FR-OWN";
 export async function reassignVulnerabilityOwner(vulnerabilityId: bigint, newOwnerUserId: bigint, actor: Actor) {
   const vulnerability = await prisma.vulnerability.findUnique({ where: { id: vulnerabilityId } });
   if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();
+  await assertProductAccess(vulnerability.productId, actor);
   await assertActiveUser(newOwnerUserId);
 
   if (vulnerability.ownerUserId === newOwnerUserId) return vulnerability;
@@ -50,6 +54,19 @@ export async function reassignVulnerabilityOwner(vulnerabilityId: bigint, newOwn
       tx,
     );
 
+    // Closes the same gap identifyAffectedInstallations' own auto-assign
+    // closed: handing off ownership previously never told the new owner —
+    // they'd only find out by chance. Points at the vulnerability itself, the
+    // notification centre's click-through target (NotificationsPage.tsx).
+    await notify(tx, {
+      recipientUserId: newOwnerUserId,
+      notificationType: NotificationType.Assignment,
+      message: `${vulnerability.vulnerabilityCode}: assigned to you as owner`,
+      relatedRecordType: "Vulnerability",
+      relatedRecordId: vulnerabilityId,
+      createdBy: actor.id,
+    });
+
     return updated;
   });
 }
@@ -65,6 +82,7 @@ export async function reassignVulnerabilityOwner(vulnerabilityId: bigint, newOwn
 export async function reassignProductOwner(productId: bigint, newOwnerUserId: bigint, actor: Actor) {
   const product = await prisma.product.findUnique({ where: { id: productId } });
   if (!product || product.isArchived) throw Errors.notFound();
+  await assertOwnerOrAdmin(product.ownerUserId, actor);
   await assertActiveUser(newOwnerUserId);
 
   if (product.ownerUserId === newOwnerUserId) return product;
@@ -110,8 +128,12 @@ export async function reassignProductOwner(productId: bigint, newOwnerUserId: bi
 // contact) and from remediation_records.assigned_to_user_id (who is doing
 // the actual fix).
 export async function assignInstanceOwner(instanceId: bigint, newOwnerUserId: bigint, actor: Actor) {
-  const instance = await prisma.affectedClientInstallation.findUnique({ where: { id: instanceId } });
+  const instance = await prisma.affectedClientInstallation.findUnique({
+    where: { id: instanceId },
+    include: { vulnerability: { select: { id: true, vulnerabilityCode: true } } },
+  });
   if (!instance || instance.isArchived) throw Errors.notFound();
+  await assertInstallationAccess(instance.installationId, actor);
   await assertActiveUser(newOwnerUserId);
 
   if (instance.ownerUserId === newOwnerUserId) return instance;
@@ -146,6 +168,17 @@ export async function assignInstanceOwner(instanceId: bigint, newOwnerUserId: bi
       },
       tx,
     );
+
+    // Same reasoning as reassignVulnerabilityOwner above: links to the
+    // vulnerability — there is no standalone instance-detail page.
+    await notify(tx, {
+      recipientUserId: newOwnerUserId,
+      notificationType: NotificationType.Assignment,
+      message: `${instance.vulnerability.vulnerabilityCode}: assigned to you as instance owner`,
+      relatedRecordType: "Vulnerability",
+      relatedRecordId: instance.vulnerability.id,
+      createdBy: actor.id,
+    });
 
     return updated;
   });

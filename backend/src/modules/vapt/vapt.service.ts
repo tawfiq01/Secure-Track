@@ -14,6 +14,7 @@ import { writeAuditLog } from "../../lib/audit.js";
 import { Errors } from "../../lib/errors.js";
 import { nextCode } from "../../lib/codeSequence.js";
 import { assertTestTransition } from "../../lib/testStatus.js";
+import { assertApplicationAccess, assertProductAccess } from "../../lib/productAccess.js";
 import type { Actor } from "../../lib/actor.js";
 import * as vulnerabilitiesService from "../vulnerabilities/vulnerabilities.service.js";
 
@@ -45,6 +46,7 @@ export async function registerTest(input: RegisterTestInput, actor: Actor) {
   const applicationId = BigInt(input.applicationId);
   const application = await prisma.application.findUnique({ where: { id: applicationId } });
   if (!application || application.isArchived) throw Errors.notFound();
+  await assertProductAccess(application.productId, actor);
 
   const productVersionId = BigInt(input.productVersionId);
   const productVersion = await prisma.productVersion.findUnique({ where: { id: productVersionId } });
@@ -166,6 +168,7 @@ export async function updateTestStatus(id: bigint, input: UpdateTestStatusInput,
     include: { application: { include: { product: true } } },
   });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertProductAccess(current.application.productId, actor);
   assertTestTransition(current.status, input.status);
 
   if (input.status === TestStatus.Completed && (!input.endDate || !input.reportReference?.trim())) {
@@ -262,6 +265,7 @@ export interface RequestRetestInput {
 export async function requestRetest(originalTestId: bigint, input: RequestRetestInput, actor: Actor) {
   const original = await prisma.securityTest.findUnique({ where: { id: originalTestId } });
   if (!original || original.isArchived) throw Errors.notFound();
+  await assertApplicationAccess(original.applicationId, actor);
   if (original.status !== TestStatus.Completed && original.status !== TestStatus.PartiallyTested) {
     throw Errors.invalidValue("Only a Completed or Partially Tested test can be sent for retest");
   }
@@ -336,6 +340,7 @@ export interface AddFindingInput {
 export async function addFinding(testId: bigint, input: AddFindingInput, actor: Actor) {
   const test = await prisma.securityTest.findUnique({ where: { id: testId } });
   if (!test || test.isArchived) throw Errors.notFound();
+  await assertApplicationAccess(test.applicationId, actor);
 
   const existingCount = await prisma.securityFinding.count({ where: { securityTestId: testId } });
   const findingReference = input.findingReference?.trim() || `F-${existingCount + 1}`;
@@ -383,6 +388,7 @@ export async function linkFindingToVulnerability(findingId: bigint, vulnerabilit
     include: { securityTest: true },
   });
   if (!finding || finding.isArchived) throw Errors.notFound();
+  await assertApplicationAccess(finding.securityTest.applicationId, actor);
 
   const vulnerability = await prisma.vulnerability.findUnique({ where: { id: vulnerabilityId } });
   if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();

@@ -33,6 +33,7 @@ import { reportsRouter } from "./modules/reports/reports.routes.js";
 import { employeeImportRouter } from "./modules/employee-import/employeeImport.routes.js";
 import { technologyImportRouter } from "./modules/technology-import/technologyImport.routes.js";
 import { rolesRouter } from "./modules/roles/roles.routes.js";
+import { brandingRouter } from "./modules/branding/branding.routes.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 
 const PgSession = connectPgSimple(session);
@@ -83,6 +84,14 @@ export function createApp() {
   });
 
   app.use("/api/v1/auth", authRouter);
+  // Registered before every other /api/v1 router: each of those applies
+  // requireAuth as blanket router-level middleware with no sub-path (e.g.
+  // usersRouter.use(requireAuth)), which — since they all share the same
+  // /api/v1 mount prefix — would otherwise intercept an unauthenticated
+  // GET /branding before Express ever reaches this router's own route for
+  // it. brandingRouter's own write routes still gate themselves with
+  // requireAuth individually; only its GET is meant to be public.
+  app.use("/api/v1", brandingRouter);
   app.use("/api/v1", usersRouter);
   app.use("/api/v1", productsRouter);
   app.use("/api/v1", technologiesRouter);

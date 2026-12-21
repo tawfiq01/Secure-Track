@@ -55,6 +55,12 @@ export async function createClient(input: CreateClientInput, actor: Actor) {
 export interface ListClientsFilter {
   search?: string;
   status?: ClientStatus;
+  // Database Permissions' "Register database instance" form (and anywhere
+  // else that needs "clients licensed to a product this actor owns"):
+  // narrows to clients with at least one non-archived ClientProduct against
+  // one of these products. Frontend-driven scoping only — listClients
+  // itself stays a plain read, same as every other list in the app.
+  productIds?: bigint[];
 }
 
 export function listClients(filter: ListClientsFilter) {
@@ -67,6 +73,9 @@ export function listClients(filter: ListClientsFilter) {
             { name: { contains: filter.search, mode: "insensitive" } },
             { code: { contains: filter.search, mode: "insensitive" } },
           ]
+        : undefined,
+      clientProducts: filter.productIds
+        ? { some: { isArchived: false, productId: { in: filter.productIds } } }
         : undefined,
     },
     orderBy: { name: "asc" },

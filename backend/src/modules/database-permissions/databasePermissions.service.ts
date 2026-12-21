@@ -14,6 +14,7 @@ import { Errors } from "../../lib/errors.js";
 import { assertNoSecret } from "../../lib/secrets.js";
 import { isObjectCreationPrivilege, resolveEffectivePrivileges, wouldCreateCycle } from "../../lib/databasePrivileges.js";
 import { addDays } from "../../lib/sla.js";
+import { assertDatabaseInstanceAccess, assertProductAccess } from "../../lib/productAccess.js";
 import type { Actor } from "../../lib/actor.js";
 import * as actionsService from "../actions/actions.service.js";
 
@@ -74,6 +75,7 @@ export async function registerInstance(input: RegisterInstanceInput, actor: Acto
   if (!application || application.isArchived) throw Errors.notFound();
   if (!environment || environment.isArchived) throw Errors.notFound();
   if (!databaseType) throw Errors.invalidValue("Database type must be one of the configured database types");
+  await assertProductAccess(product.id, actor);
 
   const instanceReference = input.instanceReference?.trim() || null;
   if (instanceReference) {
@@ -161,6 +163,7 @@ export async function registerAccount(instanceId: bigint, input: RegisterAccount
   assertNoSecret(input.purpose, "purpose");
   const instance = await prisma.databaseInstance.findUnique({ where: { id: instanceId } });
   if (!instance || instance.isArchived) throw Errors.notFound();
+  await assertProductAccess(instance.productId, actor);
 
   const databaseUsername = input.databaseUsername.trim();
   const duplicate = await prisma.databaseAccount.findUnique({
@@ -248,6 +251,7 @@ export async function getAccount(id: bigint) {
 export async function registerRole(instanceId: bigint, roleName: string, actor: Actor) {
   const instance = await prisma.databaseInstance.findUnique({ where: { id: instanceId } });
   if (!instance || instance.isArchived) throw Errors.notFound();
+  await assertProductAccess(instance.productId, actor);
 
   const name = roleName.trim();
   const duplicate = await prisma.databaseRole.findUnique({ where: { instanceId_roleName: { instanceId, roleName: name } } });
@@ -266,6 +270,7 @@ export async function registerRole(instanceId: bigint, roleName: string, actor: 
 export async function grantRoleToAccount(accountId: bigint, grantedRoleId: bigint, actor: Actor) {
   const account = await prisma.databaseAccount.findUnique({ where: { id: accountId } });
   if (!account || account.isArchived) throw Errors.notFound();
+  await assertDatabaseInstanceAccess(account.instanceId, actor);
   const role = await prisma.databaseRole.findUnique({ where: { id: grantedRoleId } });
   if (!role || role.isArchived || role.instanceId !== account.instanceId) throw Errors.notFound();
 
@@ -283,6 +288,7 @@ export async function grantRoleToAccount(accountId: bigint, grantedRoleId: bigin
 export async function grantRoleToRole(holderRoleId: bigint, grantedRoleId: bigint, actor: Actor) {
   const holder = await prisma.databaseRole.findUnique({ where: { id: holderRoleId } });
   if (!holder || holder.isArchived) throw Errors.notFound();
+  await assertDatabaseInstanceAccess(holder.instanceId, actor);
   const granted = await prisma.databaseRole.findUnique({ where: { id: grantedRoleId } });
   if (!granted || granted.isArchived || granted.instanceId !== holder.instanceId) throw Errors.notFound();
 
@@ -302,6 +308,13 @@ export async function grantRoleToRole(holderRoleId: bigint, grantedRoleId: bigin
 export async function revokeRoleGrant(id: bigint, actor: Actor) {
   const grant = await prisma.databaseRoleGrant.findUnique({ where: { id } });
   if (!grant || grant.isArchived) throw Errors.notFound();
+  if (grant.accountId) {
+    const account = await prisma.databaseAccount.findUnique({ where: { id: grant.accountId } });
+    if (account) await assertDatabaseInstanceAccess(account.instanceId, actor);
+  } else if (grant.holderRoleId) {
+    const holder = await prisma.databaseRole.findUnique({ where: { id: grant.holderRoleId } });
+    if (holder) await assertDatabaseInstanceAccess(holder.instanceId, actor);
+  }
   const updated = await prisma.databaseRoleGrant.update({ where: { id }, data: { isArchived: true } });
 
   if (grant.accountId) await evaluateCompliance(grant.accountId, actor);
@@ -338,12 +351,14 @@ export async function addPrivilege(input: AddPrivilegeInput, actor: Actor) {
   if (input.accountId) {
     account = await prisma.databaseAccount.findUnique({ where: { id: BigInt(input.accountId) } });
     if (!account || account.isArchived) throw Errors.notFound();
+    await assertDatabaseInstanceAccess(account.instanceId, actor);
     if (account.accountType === DatabaseAccountType.ApplicationRuntime && isObjectCreationPrivilege(input.privilegeType)) {
       throw Errors.prohibitedPrivilegeBlocked();
     }
   } else {
     role = await prisma.databaseRole.findUnique({ where: { id: BigInt(input.roleId!) } });
     if (!role || role.isArchived) throw Errors.notFound();
+    await assertDatabaseInstanceAccess(role.instanceId, actor);
   }
 
   const privilege = await prisma.$transaction(async (tx) => {
@@ -373,6 +388,13 @@ export async function addPrivilege(input: AddPrivilegeInput, actor: Actor) {
 export async function revokePrivilege(id: bigint, actor: Actor) {
   const privilege = await prisma.databasePrivilege.findUnique({ where: { id } });
   if (!privilege || privilege.isArchived) throw Errors.notFound();
+  if (privilege.accountId) {
+    const account = await prisma.databaseAccount.findUnique({ where: { id: privilege.accountId } });
+    if (account) await assertDatabaseInstanceAccess(account.instanceId, actor);
+  } else if (privilege.roleId) {
+    const role = await prisma.databaseRole.findUnique({ where: { id: privilege.roleId } });
+    if (role) await assertDatabaseInstanceAccess(role.instanceId, actor);
+  }
   const updated = await prisma.databasePrivilege.update({ where: { id }, data: { isArchived: true } });
 
   if (privilege.accountId) await evaluateCompliance(privilege.accountId, actor);
@@ -460,6 +482,7 @@ export interface RecordReviewInput {
 export async function recordReview(accountId: bigint, input: RecordReviewInput, actor: Actor) {
   const account = await prisma.databaseAccount.findUnique({ where: { id: accountId } });
   if (!account || account.isArchived) throw Errors.notFound();
+  await assertDatabaseInstanceAccess(account.instanceId, actor);
 
   const reviewDate = new Date(input.reviewDate);
   const nextReviewDate = input.nextReviewDate ? new Date(input.nextReviewDate) : addDays(reviewDate, REVIEW_CYCLE_DAYS);

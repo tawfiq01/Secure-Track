@@ -1,6 +1,7 @@
 import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { Errors } from "../../lib/errors.js";
+import { assertApplicationAccess } from "../../lib/productAccess.js";
 import type { Actor } from "../../lib/actor.js";
 import type { SupportStatus, TechnologyRole } from "@prisma/client";
 
@@ -130,6 +131,7 @@ export interface AttachApplicationTechnologyInput {
 
 export async function attachApplicationTechnology(input: AttachApplicationTechnologyInput, actor: Actor) {
   const applicationId = BigInt(input.applicationId);
+  await assertApplicationAccess(applicationId, actor);
   const technologyVersionId = BigInt(input.technologyVersionId);
   const productVersionId = input.productVersionId ? BigInt(input.productVersionId) : null;
 
@@ -191,6 +193,7 @@ export async function attachApplicationTechnology(input: AttachApplicationTechno
 export async function archiveApplicationTechnology(id: bigint, actor: Actor) {
   const row = await prisma.applicationTechnology.findUnique({ where: { id } });
   if (!row || row.isArchived) throw Errors.notFound();
+  await assertApplicationAccess(row.applicationId, actor);
 
   const archived = await prisma.applicationTechnology.update({
     where: { id },

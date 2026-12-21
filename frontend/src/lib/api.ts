@@ -49,6 +49,7 @@ export interface SessionUser {
   displayName: string;
   email: string;
   mfaEnabled: boolean;
+  isSuperAdmin: boolean;
 }
 
 // --- Step 2: products, clients, technology, dependency registers ---------
@@ -296,6 +297,17 @@ export interface RoleDetail {
   users: RoleUserRef[];
 }
 
+export interface BrandingAsset {
+  dataUrl: string;
+  mimeType: string;
+  updatedAt: string;
+}
+
+export interface Branding {
+  logo: BrandingAsset | null;
+  favicon: BrandingAsset | null;
+}
+
 // FR-IMP: employee bulk import. ImportMode/ImportStatus mirror the Prisma
 // enums of the same name (backend/prisma/schema.prisma's ImportJob).
 export type ImportMode = "ValidRowsOnly" | "AllOrNothing";
@@ -339,7 +351,12 @@ export interface AffectedInstance {
   dueDate: string | null;
   ownerUserId: string | null;
   owner?: UserRef | null;
-  installation?: { client?: { name: string }; environment?: { name: string }; application?: { name: string } };
+  installation?: {
+    client?: { name: string };
+    environment?: { name: string };
+    application?: { name: string };
+    product?: { id: string; name: string; ownerUserId: string | null };
+  };
 }
 
 export interface VulnerabilityDetail extends Vulnerability {
@@ -772,6 +789,8 @@ export const api = {
     }),
   logout: () => request<void>("/auth/logout", { method: "POST" }),
   me: () => request<{ user: SessionUser }>("/auth/me"),
+  changeOwnPassword: (currentPassword: string, newPassword: string) =>
+    request<void>("/auth/me/password", { method: "PUT", body: JSON.stringify({ currentPassword, newPassword }) }),
 
   // FR-PRD
   listProducts: () => request<{ items: Product[] }>("/products"),
@@ -832,7 +851,12 @@ export const api = {
     }),
 
   // FR-CLT
-  listClients: () => request<{ items: Client[] }>("/clients"),
+  listClients: (filter?: { productIds?: string[] }) => {
+    const params = new URLSearchParams();
+    if (filter?.productIds && filter.productIds.length > 0) params.set("productIds", filter.productIds.join(","));
+    const qs = params.toString();
+    return request<{ items: Client[] }>(`/clients${qs ? `?${qs}` : ""}`);
+  },
   createClient: (input: { name: string; code: string; clientCategory: string }) =>
     request<Client>("/clients", { method: "POST", body: JSON.stringify(input) }),
   getClient: (id: string) => request<ClientDetail>(`/clients/${id}`),
@@ -1254,4 +1278,23 @@ export const api = {
     request<RoleDetail>(`/roles/${roleId}/users`, { method: "POST", body: JSON.stringify({ userId }) }),
   unassignUserFromRole: (roleId: string, userId: string) =>
     request<RoleDetail>(`/roles/${roleId}/users/${userId}`, { method: "DELETE" }),
+
+  // Configuration -> Branding: logo/favicon. GET is public (no session
+  // needed — the Login page renders it too), the writes require being a
+  // Super Administrator. Upload is multipart, same reason as the import
+  // uploads above: the browser needs to set its own boundary.
+  getBranding: () => request<Branding>("/branding"),
+  uploadBrandingAsset: async (kind: "logo" | "favicon", file: File): Promise<BrandingAsset> => {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(`/api/v1/branding/${kind}`, { method: "POST", credentials: "include", body: form });
+    if (!res.ok) {
+      const problem = (await res.json().catch(() => null)) as ApiProblem | null;
+      throw new ApiError(
+        problem ?? { type: "/problems/unknown", title: "Could not upload the file", status: res.status, code: "ST-9000", correlation_id: "unknown" },
+      );
+    }
+    return res.json();
+  },
+  clearBrandingAsset: (kind: "logo" | "favicon") => request<void>(`/branding/${kind}`, { method: "DELETE" }),
 };

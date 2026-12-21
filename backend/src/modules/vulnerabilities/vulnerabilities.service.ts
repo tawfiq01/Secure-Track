@@ -22,6 +22,9 @@ import { versionInRange } from "../../lib/versionCompare.js";
 import { assertFixationTransition } from "../../lib/fixation.js";
 import { assertConfirmationTransition, assertDeploymentTransition, assertVerificationTransition } from "../../lib/deployment.js";
 import { resolveTargetDays, addDays } from "../../lib/sla.js";
+import { assertInstallationAccess, assertOwnerOrAdmin, assertProductAccess } from "../../lib/productAccess.js";
+import { notify } from "../notifications/notifications.service.js";
+import { NotificationType } from "@prisma/client";
 import type { Actor } from "../../lib/actor.js";
 
 const MODULE_CODE = "FR-VUL";
@@ -124,6 +127,7 @@ export async function createVulnerability(input: CreateVulnerabilityInput, actor
   const productId = BigInt(input.productId);
   const product = await prisma.product.findUnique({ where: { id: productId } });
   if (!product || product.isArchived) throw Errors.notFound();
+  await assertOwnerOrAdmin(product.ownerUserId, actor);
 
   const category = await prisma.vulnerabilityCategory.findFirst({
     where: { name: input.category.trim(), isArchived: false },
@@ -183,7 +187,12 @@ export async function createVulnerability(input: CreateVulnerabilityInput, actor
         exploitKnown: input.exploitKnown ?? false,
         discoveredOn,
         targetDate,
-        ownerUserId: input.ownerUserId ? BigInt(input.ownerUserId) : undefined,
+        // FR-OWN: a new vulnerability starts owned by its product's own
+        // security owner (not always the actor — a super admin creating on
+        // behalf of a product they don't own shouldn't become its owner) —
+        // reassignable afterward via the existing OwnerControl/
+        // reassignVulnerabilityOwner path. An explicit ownerUserId still wins.
+        ownerUserId: input.ownerUserId ? BigInt(input.ownerUserId) : product.ownerUserId ?? undefined,
         impactDescription: input.impactDescription,
         remediationGuidance: input.remediationGuidance,
         reportedBy: actor.id,
@@ -261,7 +270,17 @@ export async function getVulnerability(id: bigint) {
       },
       instances: {
         include: {
-          installation: { include: { client: true, environment: true, application: true } },
+          installation: {
+            include: {
+              client: true,
+              environment: true,
+              application: true,
+              // Governs write access to this instance (assertInstallationAccess) —
+              // not always vulnerability.product, since a Technology-type match
+              // can land on another product's installation.
+              product: { select: { id: true, name: true, ownerUserId: true } },
+            },
+          },
           // Never the whole User row here: it carries passwordHash/mfaSecretEnc.
           owner: { select: { id: true, username: true, displayName: true, email: true } },
         },
@@ -288,6 +307,7 @@ export async function updateSeverity(
 ) {
   const current = await prisma.vulnerability.findUnique({ where: { id } });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertProductAccess(current.productId, actor);
 
   const cvssScore = input.cvssScore ?? (current.cvssScore !== null ? Number(current.cvssScore) : undefined);
   const derivedSeverity = severityFromCvss(cvssScore);
@@ -332,6 +352,7 @@ export async function updateFixationStatus(
 ) {
   const current = await prisma.vulnerability.findUnique({ where: { id } });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertProductAccess(current.productId, actor);
 
   assertFixationTransition(current.fixationStatus, input.status);
   if (input.status === FixationStatus.FalsePositive && !input.reason?.trim()) {
@@ -411,6 +432,7 @@ export interface AddSourceInput {
 export async function addSource(vulnerabilityId: bigint, input: AddSourceInput, actor: Actor) {
   const vulnerability = await prisma.vulnerability.findUnique({ where: { id: vulnerabilityId } });
   if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();
+  await assertProductAccess(vulnerability.productId, actor);
 
   const source = await prisma.vulnerabilitySource.create({
     data: {
@@ -460,6 +482,7 @@ export interface AddAffectedComponentInput {
 export async function addAffectedComponent(vulnerabilityId: bigint, input: AddAffectedComponentInput, actor: Actor) {
   const vulnerability = await prisma.vulnerability.findUnique({ where: { id: vulnerabilityId } });
   if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();
+  await assertProductAccess(vulnerability.productId, actor);
 
   const idByType: Record<ComponentType, string | undefined> = {
     Application: input.applicationId,
@@ -512,6 +535,10 @@ export async function addAffectedComponent(vulnerabilityId: bigint, input: AddAf
 // "Affected components" list and out of future identify-affected runs, but
 // any AffectedClientInstallation it already produced is untouched.
 export async function archiveAffectedComponent(vulnerabilityId: bigint, componentId: bigint, actor: Actor) {
+  const vulnerability = await prisma.vulnerability.findUnique({ where: { id: vulnerabilityId } });
+  if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();
+  await assertProductAccess(vulnerability.productId, actor);
+
   const component = await prisma.affectedComponent.findUnique({ where: { id: componentId } });
   if (!component || component.vulnerabilityId !== vulnerabilityId || component.isArchived) throw Errors.notFound();
 
@@ -545,6 +572,7 @@ export async function archiveAffectedComponent(vulnerabilityId: bigint, componen
 export async function identifyAffectedInstallations(vulnerabilityId: bigint, actor: Actor) {
   const vulnerability = await prisma.vulnerability.findUnique({ where: { id: vulnerabilityId } });
   if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();
+  await assertProductAccess(vulnerability.productId, actor);
 
   const components = await prisma.affectedComponent.findMany({
     where: { vulnerabilityId, isArchived: false },
@@ -553,6 +581,7 @@ export async function identifyAffectedInstallations(vulnerabilityId: bigint, act
   interface Match {
     installationId: bigint;
     clientId: bigint;
+    productId: bigint;
     environmentIsProduction: boolean;
     confirmationRequired: boolean;
   }
@@ -571,6 +600,7 @@ export async function identifyAffectedInstallations(vulnerabilityId: bigint, act
           matches.set(row.installationId.toString(), {
             installationId: row.installationId,
             clientId: row.installation.clientId,
+            productId: row.installation.productId,
             environmentIsProduction: row.installation.environment.isProduction,
             confirmationRequired: row.installation.client.confirmationRequired,
           });
@@ -586,6 +616,7 @@ export async function identifyAffectedInstallations(vulnerabilityId: bigint, act
           matches.set(row.installationId.toString(), {
             installationId: row.installationId,
             clientId: row.installation.clientId,
+            productId: row.installation.productId,
             environmentIsProduction: row.installation.environment.isProduction,
             confirmationRequired: row.installation.client.confirmationRequired,
           });
@@ -600,6 +631,7 @@ export async function identifyAffectedInstallations(vulnerabilityId: bigint, act
         matches.set(row.id.toString(), {
           installationId: row.id,
           clientId: row.clientId,
+          productId: row.productId,
           environmentIsProduction: row.environment.isProduction,
           confirmationRequired: row.client.confirmationRequired,
         });
@@ -615,6 +647,7 @@ export async function identifyAffectedInstallations(vulnerabilityId: bigint, act
           matches.set(row.id.toString(), {
             installationId: row.id,
             clientId: row.clientId,
+            productId: row.productId,
             environmentIsProduction: row.environment.isProduction,
             confirmationRequired: row.client.confirmationRequired,
           });
@@ -636,6 +669,18 @@ export async function identifyAffectedInstallations(vulnerabilityId: bigint, act
       const environmentType = match.environmentIsProduction ? "Production" : "NonProduction";
       const targetDays = await resolveTargetDays(vulnerability.internalSeverity, environmentType, vulnerability.productId, today);
 
+      // Auto-own the instance to whichever product actually owns the
+      // installation it landed on — not always the vulnerability's own
+      // product, since a Technology-type match (above) can span products
+      // that happen to share the same technology version. That product's
+      // owner is who "takes care of it from there" (FR-OWN), so they get a
+      // notification immediately rather than finding out by chance.
+      const installationProduct = await tx.product.findUnique({
+        where: { id: match.productId },
+        select: { ownerUserId: true },
+      });
+      const ownerUserId = installationProduct?.ownerUserId ?? undefined;
+
       const instance = await tx.affectedClientInstallation.create({
         data: {
           vulnerabilityId,
@@ -649,10 +694,26 @@ export async function identifyAffectedInstallations(vulnerabilityId: bigint, act
           // even though closure math already treats anything but Confirmed
           // as unsatisfied for such a client.
           confirmationStatus: match.confirmationRequired ? ConfirmationStatus.Pending : ConfirmationStatus.NotRequired,
+          ownerUserId,
           createdBy: actor.id,
         },
       });
       created.push(instance.id);
+
+      if (ownerUserId) {
+        // Points at the vulnerability itself, not the instance: there is no
+        // standalone instance-detail page to link to — the "Affected
+        // installations" table on the vulnerability's own page is the only
+        // place this instance is ever shown.
+        await notify(tx, {
+          recipientUserId: ownerUserId,
+          notificationType: NotificationType.Assignment,
+          message: `${vulnerability.vulnerabilityCode}: new affected instance assigned to you`,
+          relatedRecordType: "Vulnerability",
+          relatedRecordId: vulnerability.id,
+          createdBy: actor.id,
+        });
+      }
     }
 
     if (created.length > 0) {
@@ -687,6 +748,7 @@ export async function createInstanceFromDependencyRow(
 ) {
   const vulnerability = await prisma.vulnerability.findUnique({ where: { id: vulnerabilityId } });
   if (!vulnerability || vulnerability.isArchived) throw Errors.notFound();
+  await assertProductAccess(vulnerability.productId, actor);
 
   const row = await prisma.clientDependencyVersion.findUnique({
     where: { id: clientDependencyVersionId },
@@ -703,29 +765,59 @@ export async function createInstanceFromDependencyRow(
   const today = new Date();
   const targetDays = await resolveTargetDays(vulnerability.internalSeverity, environmentType, vulnerability.productId, today);
 
-  const instance = await prisma.affectedClientInstallation.create({
-    data: {
-      vulnerabilityId,
-      installationId: row.installationId,
-      clientId: row.installation.clientId,
-      identificationMethod: IdentificationMethod.Manual,
-      detectedOn: today,
-      dueDate: targetDays ? addDays(today, targetDays) : undefined,
-      confirmationStatus: row.installation.client.confirmationRequired
-        ? ConfirmationStatus.Pending
-        : ConfirmationStatus.NotRequired,
-      createdBy: actor.id,
-    },
+  // Same auto-own-to-the-installation's-product-owner treatment as
+  // identifyAffectedInstallations above, for consistency between the two
+  // instance-creation paths.
+  const installationProduct = await prisma.product.findUnique({
+    where: { id: row.installation.productId },
+    select: { ownerUserId: true },
   });
+  const ownerUserId = installationProduct?.ownerUserId ?? undefined;
 
-  await writeAuditLog({
-    userId: actor.id,
-    userName: actor.username,
-    moduleCode: MODULE_CODE,
-    action: "Create",
-    recordType: "AffectedClientInstallation",
-    recordId: instance.id,
-    newValue: { vulnerabilityId: vulnerabilityId.toString(), source: "dependency-row" },
+  const instance = await prisma.$transaction(async (tx) => {
+    const created = await tx.affectedClientInstallation.create({
+      data: {
+        vulnerabilityId,
+        installationId: row.installationId,
+        clientId: row.installation.clientId,
+        identificationMethod: IdentificationMethod.Manual,
+        detectedOn: today,
+        dueDate: targetDays ? addDays(today, targetDays) : undefined,
+        confirmationStatus: row.installation.client.confirmationRequired
+          ? ConfirmationStatus.Pending
+          : ConfirmationStatus.NotRequired,
+        ownerUserId,
+        createdBy: actor.id,
+      },
+    });
+
+    await writeAuditLog(
+      {
+        userId: actor.id,
+        userName: actor.username,
+        moduleCode: MODULE_CODE,
+        action: "Create",
+        recordType: "AffectedClientInstallation",
+        recordId: created.id,
+        newValue: { vulnerabilityId: vulnerabilityId.toString(), source: "dependency-row" },
+      },
+      tx,
+    );
+
+    if (ownerUserId) {
+      // Same reasoning as identifyAffectedInstallations above: link to the
+      // vulnerability, since that's the only page this instance appears on.
+      await notify(tx, {
+        recipientUserId: ownerUserId,
+        notificationType: NotificationType.Assignment,
+        message: `${vulnerability.vulnerabilityCode}: new affected instance assigned to you`,
+        relatedRecordType: "Vulnerability",
+        relatedRecordId: vulnerability.id,
+        createdBy: actor.id,
+      });
+    }
+
+    return created;
   });
 
   return instance;
@@ -746,6 +838,7 @@ export async function markInstanceNotApplicable(
 
   const current = await prisma.affectedClientInstallation.findUnique({ where: { id: instanceId } });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertInstallationAccess(current.installationId, actor);
 
   const updated = await prisma.$transaction(async (tx) => {
     const row = await tx.affectedClientInstallation.update({
@@ -857,6 +950,7 @@ export async function updateDeploymentStatus(
 ) {
   const current = await prisma.affectedClientInstallation.findUnique({ where: { id: instanceId } });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertInstallationAccess(current.installationId, actor);
   assertInstanceWorkflowOpen(current);
   assertDeploymentTransition(current.deploymentStatus, input.status);
   if (input.status === DeploymentStatus.RolledBack && !input.notes?.trim()) {
@@ -912,6 +1006,7 @@ export async function updateVerificationStatus(
 ) {
   const current = await prisma.affectedClientInstallation.findUnique({ where: { id: instanceId } });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertInstallationAccess(current.installationId, actor);
   assertInstanceWorkflowOpen(current);
   assertVerificationTransition(current.verificationStatus, input.status);
 
@@ -963,6 +1058,7 @@ export async function updateVerificationStatus(
 export async function updateConfirmationStatus(instanceId: bigint, status: ConfirmationStatus, actor: Actor) {
   const current = await prisma.affectedClientInstallation.findUnique({ where: { id: instanceId } });
   if (!current || current.isArchived) throw Errors.notFound();
+  await assertInstallationAccess(current.installationId, actor);
   assertInstanceWorkflowOpen(current);
   assertConfirmationTransition(current.confirmationStatus, status);
 

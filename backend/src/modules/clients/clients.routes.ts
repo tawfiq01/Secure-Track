@@ -28,9 +28,16 @@ const createClientSchema = z.object({
 clientsRouter.get("/clients", async (req, res, next) => {
   try {
     const query = z
-      .object({ search: z.string().optional(), status: clientStatus.optional() })
+      .object({ search: z.string().optional(), status: clientStatus.optional(), productIds: z.string().optional() })
       .parse(req.query);
-    const list = await clients.listClients(query);
+    const productIds = query.productIds
+      ? query.productIds
+          .split(",")
+          .map((id) => id.trim())
+          .filter(Boolean)
+          .map((id) => parseId(id))
+      : undefined;
+    const list = await clients.listClients({ search: query.search, status: query.status, productIds });
     res.json({ items: list, total: list.length });
   } catch (err) {
     next(err);

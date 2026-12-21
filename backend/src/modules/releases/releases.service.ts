@@ -3,6 +3,7 @@ import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { Errors } from "../../lib/errors.js";
 import { assertFixationTransition } from "../../lib/fixation.js";
+import { assertProductAccess } from "../../lib/productAccess.js";
 import { recomputeClosureStatus } from "../vulnerabilities/vulnerabilities.service.js";
 import type { Actor } from "../../lib/actor.js";
 
@@ -20,6 +21,7 @@ const MODULE_CODE = "FR-REL";
 export async function publishRelease(productVersionId: bigint, actor: Actor) {
   const version = await prisma.productVersion.findUnique({ where: { id: productVersionId } });
   if (!version || version.isArchived) throw Errors.notFound();
+  await assertProductAccess(version.productId, actor);
 
   return prisma.$transaction(async (tx) => {
     const releaseDate = version.releaseDate ?? new Date();

@@ -11,10 +11,12 @@ import {
   type DatabasePrivilegeType,
   type DatabaseTypeOption,
   type Environment,
+  type Product,
   type ProductDetail,
 } from "../lib/api";
 import { badgeClass, databaseInstanceLabel, humanize, statusTone } from "../lib/ui";
 import { EmployeePicker } from "../components/EmployeePicker";
+import { useAuth } from "../lib/AuthContext";
 
 // "Register account" needs to tell instances apart by what they actually
 // are (engine + schema), not just by application/environment — several
@@ -51,10 +53,12 @@ const PERMISSION_PRIVILEGES: Record<"Read" | "Write", DatabasePrivilegeType[]> =
 // resolution live on the account detail page; this page is the register +
 // Quick Add, the same split SecurityTestingPage/VulnerabilityDetailPage use.
 export function DatabasePermissionsPage() {
+  const { user } = useAuth();
   const [instances, setInstances] = useState<DatabaseInstance[]>([]);
   const [accounts, setAccounts] = useState<DatabaseAccount[]>([]);
   const [overdueReviews, setOverdueReviews] = useState<DatabaseAccount[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [databaseTypes, setDatabaseTypes] = useState<DatabaseTypeOption[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -112,7 +116,13 @@ export function DatabasePermissionsPage() {
     setProductDetail(null);
     try {
       const cps = await loadClientProducts(cid);
-      const firstProductId = cps[0]?.product.id ?? "";
+      // Default to a product this actor can actually register an instance
+      // against — registerInstance enforces the same ownership rule
+      // server-side (assertProductAccess), so default to one the create
+      // will actually succeed for, same convention as VulnerabilitiesPage's
+      // Quick Add Product default.
+      const myCps = cps.filter((cp) => user?.isSuperAdmin || cp.product.ownerUserId === user?.id);
+      const firstProductId = myCps[0]?.product.id ?? "";
       if (firstProductId) await onProductChange(firstProductId);
     } catch (err) {
       setError(err instanceof ApiError ? err.problem.title : "Could not load this client's products");
@@ -200,22 +210,36 @@ export function DatabasePermissionsPage() {
   );
 
   async function reload() {
-    const [instanceList, accountList, overdue, clientList, environmentList, databaseTypeList] = await Promise.all([
+    const [instanceList, accountList, overdue, productList, environmentList, databaseTypeList] = await Promise.all([
       api.listDatabaseInstances(),
       api.listDatabaseAccounts(),
       api.listOverdueDatabaseReviews(),
-      api.listClients(),
+      api.listProducts(),
       api.listEnvironments(),
       api.listDatabaseTypes(),
     ]);
+    // Client dropdown is scoped to "clients licensed to a product this actor
+    // owns" (every client, for a super admin) — listClients' own productIds
+    // filter does the join server-side instead of an N+1 getClient() per
+    // client on the frontend.
+    const ownedProductIds = productList.items.filter((p) => p.ownerUserId === user?.id).map((p) => p.id);
+    const clientList = await api.listClients(user?.isSuperAdmin ? undefined : { productIds: ownedProductIds });
     setInstances(instanceList.items);
     setAccounts(accountList.items);
     setOverdueReviews(overdue.items);
     setClients(clientList.items);
+    setProducts(productList.items);
     setEnvironments(environmentList.items);
     setDatabaseTypes(databaseTypeList.items);
     if (!environmentId && environmentList.items[0]) setEnvironmentId(environmentList.items[0].id);
-    if (!accountInstanceId && instanceList.items[0]) setAccountInstanceId(instanceList.items[0].id);
+    if (!accountInstanceId) {
+      // Scoped to this actor's own products (every instance, for a super
+      // admin) — registerAccount enforces the same rule server-side.
+      const myInstance = instanceList.items.find(
+        (i) => user?.isSuperAdmin || productList.items.some((p) => p.id === i.productId && p.ownerUserId === user?.id),
+      );
+      if (myInstance) setAccountInstanceId(myInstance.id);
+    }
     if (!databaseType && databaseTypeList.items[0]) setDatabaseType(databaseTypeList.items[0].name);
     if (!clientId && clientList.items[0]) await onClientChange(clientList.items[0].id);
   }
@@ -283,6 +307,21 @@ export function DatabasePermissionsPage() {
     }
   }
 
+  // Scope the whole page to products this actor owns (every product, for a
+  // super admin): every write below (registerInstance/registerAccount/etc.)
+  // already enforces the same rule server-side via assertProductAccess/
+  // assertDatabaseInstanceAccess, so the pickers and lists here are filtered
+  // to match, same convention as VulnerabilitiesPage's myProducts.
+  const myClientProducts = clientProducts.filter((cp) => user?.isSuperAdmin || cp.product.ownerUserId === user?.id);
+  const myProductIds = new Set(
+    products.filter((p) => user?.isSuperAdmin || p.ownerUserId === user?.id).map((p) => p.id),
+  );
+  const myInstances = instances.filter((i) => user?.isSuperAdmin || myProductIds.has(i.productId));
+  const myAccounts = accounts.filter((a) => user?.isSuperAdmin || (a.instance && myProductIds.has(a.instance.productId)));
+  const myOverdueReviews = overdueReviews.filter(
+    (a) => user?.isSuperAdmin || (a.instance && myProductIds.has(a.instance.productId)),
+  );
+
   return (
     <section>
       <header className="page-header">
@@ -306,7 +345,8 @@ export function DatabasePermissionsPage() {
         <form onSubmit={onCreateInstance} className="form-row">
           <div className="field field-md">
             <label>Client<span className="required-mark">*</span></label>
-            <select value={clientId} onChange={(e) => onClientChange(e.target.value)} required>
+            <select value={clientId} onChange={(e) => onClientChange(e.target.value)} required disabled={clients.length === 0}>
+              {clients.length === 0 && <option value="">(no clients licensed to a product you own)</option>}
               {clients.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -316,9 +356,14 @@ export function DatabasePermissionsPage() {
           </div>
           <div className="field field-md">
             <label>Product<span className="required-mark">*</span></label>
-            <select value={productId} onChange={(e) => onProductChange(e.target.value)} required>
-              {clientProducts.length === 0 && <option value="">(no products licensed to this client yet)</option>}
-              {clientProducts.map((cp) => (
+            <select value={productId} onChange={(e) => onProductChange(e.target.value)} required disabled={myClientProducts.length === 0}>
+              {myClientProducts.length === 0 && clientProducts.length === 0 && (
+                <option value="">(no products licensed to this client yet)</option>
+              )}
+              {myClientProducts.length === 0 && clientProducts.length > 0 && (
+                <option value="">(you are not the security owner of any product licensed to this client)</option>
+              )}
+              {myClientProducts.map((cp) => (
                 <option key={cp.product.id} value={cp.product.id}>
                   {cp.product.name}
                 </option>
@@ -416,7 +461,7 @@ export function DatabasePermissionsPage() {
             </tr>
           </thead>
           <tbody>
-            {instances.map((i) => (
+            {myInstances.map((i) => (
               <tr key={i.id}>
                 <td>{databaseInstanceLabel(i)}</td>
                 <td>{i.client?.name ?? "—"}</td>
@@ -427,9 +472,13 @@ export function DatabasePermissionsPage() {
                 <td>{i._count?.roles ?? 0}</td>
               </tr>
             ))}
-            {instances.length === 0 && (
+            {myInstances.length === 0 && (
               <tr className="empty-row">
-                <td colSpan={7}>No database instances registered yet.</td>
+                <td colSpan={7}>
+                  {instances.length === 0
+                    ? "No database instances registered yet."
+                    : "No database instances on a product you own."}
+                </td>
               </tr>
             )}
           </tbody>
@@ -441,8 +490,9 @@ export function DatabasePermissionsPage() {
         <form onSubmit={onCreateAccount} className="form-row">
           <div className="field field-md">
             <label>Database &amp; Schema<span className="required-mark">*</span></label>
-            <select value={accountInstanceId} onChange={(e) => setAccountInstanceId(e.target.value)} required>
-              {instances.map((i) => (
+            <select value={accountInstanceId} onChange={(e) => setAccountInstanceId(e.target.value)} required disabled={myInstances.length === 0}>
+              {myInstances.length === 0 && <option value="">(no database instances on a product you own yet)</option>}
+              {myInstances.map((i) => (
                 <option key={i.id} value={i.id}>
                   {accountInstancePickerLabel(i)}
                 </option>
@@ -477,7 +527,7 @@ export function DatabasePermissionsPage() {
             <label>Owner</label>
             <EmployeePicker onPick={(u) => setOwnerUserId(u.id)} placeholder="Search employee id or name" />
           </div>
-          <button type="submit" className="btn btn-primary" disabled={submittingAccount}>
+          <button type="submit" className="btn btn-primary" disabled={submittingAccount || myInstances.length === 0}>
             {submittingAccount ? "Registering…" : "Register account"}
           </button>
         </form>
@@ -496,7 +546,7 @@ export function DatabasePermissionsPage() {
             </tr>
           </thead>
           <tbody>
-            {accounts.map((a) => (
+            {myAccounts.map((a) => (
               <tr key={a.id}>
                 <td>{a.databaseUsername}</td>
                 <td>{databaseInstanceLabel(a.instance)}</td>
@@ -512,9 +562,11 @@ export function DatabasePermissionsPage() {
                 </td>
               </tr>
             ))}
-            {accounts.length === 0 && (
+            {myAccounts.length === 0 && (
               <tr className="empty-row">
-                <td colSpan={6}>No accounts registered yet.</td>
+                <td colSpan={6}>
+                  {accounts.length === 0 ? "No accounts registered yet." : "No accounts on a product you own."}
+                </td>
               </tr>
             )}
           </tbody>
@@ -524,11 +576,11 @@ export function DatabasePermissionsPage() {
       <div className="card">
         <h3>Overdue permission reviews</h3>
         <p className="page-subtitle">BR-034: review cycle is 90 days.</p>
-        {overdueReviews.length === 0 ? (
+        {myOverdueReviews.length === 0 ? (
           <p>No accounts are overdue for review.</p>
         ) : (
           <ul>
-            {overdueReviews.map((a) => (
+            {myOverdueReviews.map((a) => (
               <li key={a.id}>
                 <Link to={`/database-accounts/${a.id}`}>{a.databaseUsername}</Link>{" "}
                 <span className="text-muted">({databaseInstanceLabel(a.instance)})</span>

@@ -1,6 +1,7 @@
 import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { Errors } from "../../lib/errors.js";
+import { assertInstallationAccess } from "../../lib/productAccess.js";
 import type { Actor } from "../../lib/actor.js";
 
 const MODULE_CODE = "FR-DST";
@@ -15,6 +16,7 @@ export async function postDailyStatusUpdate(instanceId: bigint, note: string, ac
 
   const instance = await prisma.affectedClientInstallation.findUnique({ where: { id: instanceId } });
   if (!instance || instance.isArchived) throw Errors.notFound();
+  await assertInstallationAccess(instance.installationId, actor);
 
   const record = await prisma.dailyStatusUpdate.create({
     data: { instanceId, note: note.trim(), createdBy: actor.id },

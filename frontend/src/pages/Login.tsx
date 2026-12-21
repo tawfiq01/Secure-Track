@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../lib/AuthContext";
 import { ApiError } from "../lib/api";
+import { BrandMark } from "../components/BrandMark";
 
 // SCR-01 (Login and MFA). MFA step is not wired yet — the backend's login
 // response will need to signal "enter the code next" before this form grows
@@ -32,7 +33,7 @@ export function Login() {
     <main className="login-shell">
       <div className="login-card">
         <div className="login-brand">
-          <span className="sidebar-brand-mark">ST</span>
+          <BrandMark />
           <strong style={{ fontSize: "1.15rem" }}>SecureTrack</strong>
         </div>
         <p className="login-title">Product, Client &amp; Application Security Management</p>

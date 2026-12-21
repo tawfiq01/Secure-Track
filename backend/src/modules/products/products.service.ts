@@ -2,6 +2,7 @@ import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
 import { normalizeCode } from "../../lib/codes.js";
 import { Errors } from "../../lib/errors.js";
+import { assertApplicationAccess, assertOwnerOrAdmin, assertProductAccess } from "../../lib/productAccess.js";
 import type { Actor } from "../../lib/actor.js";
 import type {
   ApplicationType,
@@ -116,6 +117,10 @@ export async function getProduct(id: bigint) {
 // archives through them is a client-relationship flow of its own — this is
 // the guard-rail that makes that flow safe, not that flow itself.)
 export async function archiveProduct(id: bigint, actor: Actor) {
+  const current = await prisma.product.findUnique({ where: { id }, select: { ownerUserId: true } });
+  if (!current) throw Errors.notFound();
+  await assertOwnerOrAdmin(current.ownerUserId, actor);
+
   const activeInstallations = await prisma.clientInstallation.count({
     where: { productId: id, isArchived: false, status: { not: "Decommissioned" } },
   });
@@ -153,6 +158,7 @@ export interface CreateApplicationInput {
 
 // FR-PRD-002: application name/code unique within the product.
 export async function createApplication(input: CreateApplicationInput, actor: Actor) {
+  await assertProductAccess(BigInt(input.productId), actor);
   const code = input.code.trim().toUpperCase();
 
   const application = await prisma.application.create({
@@ -191,6 +197,7 @@ export interface CreateModuleInput {
 }
 
 export async function createModule(input: CreateModuleInput, actor: Actor) {
+  await assertApplicationAccess(BigInt(input.applicationId), actor);
   const moduleRow = await prisma.module.create({
     data: {
       applicationId: BigInt(input.applicationId),
@@ -231,6 +238,7 @@ export interface CreateProductVersionInput {
 // current-production release", not "the one and only current version".
 export async function createProductVersion(input: CreateProductVersionInput, actor: Actor) {
   const productId = BigInt(input.productId);
+  await assertProductAccess(productId, actor);
   const applicationId = input.applicationId ? BigInt(input.applicationId) : null;
 
   return prisma.$transaction(async (tx) => {

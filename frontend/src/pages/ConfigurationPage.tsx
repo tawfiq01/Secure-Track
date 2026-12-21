@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   api,
   ApiError,
@@ -15,6 +15,8 @@ import {
 } from "../lib/api";
 import { EmployeePicker } from "../components/EmployeePicker";
 import { badgeClass, statusTone } from "../lib/ui";
+import { useAuth } from "../lib/AuthContext";
+import { useBranding } from "../lib/BrandingContext";
 
 // Configuration is a submenu (see Layout.tsx's NAV_ITEMS "children"): each
 // lookup that feeds the vulnerability detail page's "Add component" form
@@ -726,6 +728,122 @@ export function ConfigRolesPage() {
           )}
         </ul>
       </div>
+    </section>
+  );
+}
+
+const BRANDING_ACCEPT = "image/png,image/jpeg,image/svg+xml,image/webp,image/x-icon,image/vnd.microsoft.icon,.ico";
+const BRANDING_MAX_BYTES = 1 * 1024 * 1024; // matches branding.routes.ts's own multer limit
+
+function BrandingAssetCard({
+  kind,
+  title,
+  description,
+  previewClassName,
+}: {
+  kind: "logo" | "favicon";
+  title: string;
+  description: string;
+  previewClassName: string;
+}) {
+  const { user } = useAuth();
+  const { branding, reloadBranding } = useBranding();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const asset = branding[kind];
+  const canManage = user?.isSuperAdmin ?? false;
+
+  async function onPick(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // same file can be re-picked after an error
+    if (!file) return;
+    if (file.size > BRANDING_MAX_BYTES) {
+      setError("That file is over the 1 MB limit — resize or re-export it smaller and try again.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      await api.uploadBrandingAsset(kind, file);
+      await reloadBranding();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.problem.title : `Could not upload the ${kind}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onRemove() {
+    setError(null);
+    setBusy(true);
+    try {
+      await api.clearBrandingAsset(kind);
+      await reloadBranding();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.problem.title : `Could not remove the ${kind}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="card">
+      <h3>{title}</h3>
+      <p className="page-subtitle">{description}</p>
+      {!canManage && (
+        <p className="page-subtitle">Only a Super Administrator can change this — ask one to make the change for you.</p>
+      )}
+      {error && (
+        <div className="alert alert-danger" role="alert">
+          {error}
+        </div>
+      )}
+      <div className="form-row" style={{ alignItems: "center" }}>
+        <div className={previewClassName}>
+          {asset ? <img src={asset.dataUrl} alt={title} /> : <span className="page-subtitle">Default</span>}
+        </div>
+        <div className="field field-lg">
+          <input type="file" accept={BRANDING_ACCEPT} disabled={!canManage || busy} onChange={onPick} />
+        </div>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={!canManage || busy || !asset}
+          onClick={onRemove}
+        >
+          Remove
+        </button>
+      </div>
+      {asset && <p className="page-meta">Last updated {new Date(asset.updatedAt).toLocaleString()}</p>}
+    </div>
+  );
+}
+
+export function ConfigBrandingPage() {
+  return (
+    <section>
+      <header className="page-header">
+        <div>
+          <h1>Branding</h1>
+          <p className="page-subtitle">
+            The logo shown in the sidebar and on the Login page, and the browser tab's favicon — applies for every
+            user, immediately, with no restart needed. Not part of the SRS's own numbered requirements.
+          </p>
+        </div>
+      </header>
+
+      <BrandingAssetCard
+        kind="logo"
+        title="Logo"
+        description="Shown next to “SecureTrack” in the sidebar and on the Login page. PNG, JPEG, SVG or WebP, up to 1 MB."
+        previewClassName="branding-preview branding-preview-logo"
+      />
+      <BrandingAssetCard
+        kind="favicon"
+        title="Favicon"
+        description="Shown as the browser tab icon on every page, including Login. PNG, SVG or ICO work best at this size, up to 1 MB."
+        previewClassName="branding-preview branding-preview-favicon"
+      />
     </section>
   );
 }

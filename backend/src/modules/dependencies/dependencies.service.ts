@@ -1,5 +1,6 @@
 import { prisma } from "../../lib/prisma.js";
 import { writeAuditLog } from "../../lib/audit.js";
+import { assertApplicationAccess } from "../../lib/productAccess.js";
 import type { Actor } from "../../lib/actor.js";
 import type { DependencyEcosystem, DependencyScope } from "@prisma/client";
 
@@ -56,6 +57,7 @@ export interface AttachApplicationDependencyInput {
 }
 
 export async function attachApplicationDependency(input: AttachApplicationDependencyInput, actor: Actor) {
+  await assertApplicationAccess(BigInt(input.applicationId), actor);
   const row = await prisma.applicationDependency.create({
     data: {
       applicationId: BigInt(input.applicationId),
